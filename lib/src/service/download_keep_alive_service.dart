@@ -5,9 +5,11 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/download_activity_hub.dart';
 import 'package:jhentai/src/service/download_keep_alive_policy.dart';
+import 'package:jhentai/src/service/download_notification_snapshot.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/jh_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/utils/byte_util.dart';
 import 'package:jhentai/src/utils/permission_util.dart';
 
 DownloadKeepAliveService downloadKeepAliveService = DownloadKeepAliveService();
@@ -21,6 +23,7 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
   bool _ready = false;
   bool _running = false;
   bool _requestingNotificationPermission = false;
+  DownloadNotificationSnapshot? _lastSnapshot;
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies
@@ -45,42 +48,37 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
 
   /// Called from download services on every UI update. Start immediately so
   /// the service is up before the user can leave the app; debounce stops and
-  /// notification text updates.
+  /// notification text / progress updates.
   void scheduleSync() {
     if (!_ready || !GetPlatform.isAndroid) {
       return;
     }
 
-    final bool shouldRun = DownloadKeepAlivePolicy.shouldKeepAlive(
-      galleryDownloadingCount: galleryDownloadService.activeDownloadCount,
-      archiveInProgressCount: archiveDownloadService.activeDownloadCount,
-    );
+    final DownloadNotificationSnapshot snapshot = currentSnapshot();
+    final bool shouldRun = snapshot.taskCount > 0;
 
     if (shouldRun && !_running) {
       _debounce?.cancel();
-      unawaited(sync());
+      unawaited(sync(snapshot: snapshot));
       return;
     }
 
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 300), () {
+    _debounce = Timer(const Duration(milliseconds: 400), () {
       unawaited(sync());
     });
   }
 
-  Future<void> sync() async {
+  Future<void> sync({DownloadNotificationSnapshot? snapshot}) async {
     if (!GetPlatform.isAndroid) {
       return;
     }
 
-    final int galleryCount = galleryDownloadService.activeDownloadCount;
-    final int archiveCount = archiveDownloadService.activeDownloadCount;
-    final bool shouldRun = DownloadKeepAlivePolicy.shouldKeepAlive(
-      galleryDownloadingCount: galleryCount,
-      archiveInProgressCount: archiveCount,
-    );
+    final DownloadNotificationSnapshot current = snapshot ?? currentSnapshot();
+    final bool shouldRun = current.taskCount > 0;
 
     if (!shouldRun) {
+      _lastSnapshot = null;
       if (_running) {
         await _stopNative();
       }
@@ -89,9 +87,50 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
 
     await _ensureNotificationPermission();
 
-    final String title = 'downloading'.tr;
-    final String text = 'backgroundDownloadNotification'.trArgs(['${galleryCount + archiveCount}']);
-    await _startNative(title, text);
+    if (_running && _lastSnapshot?.samePayload(current) == true) {
+      return;
+    }
+
+    final String title = current.buildTitle(downloadingLabel: 'downloading'.tr);
+    final String text = current.buildText(
+      tasksLabel: 'backgroundDownloadNotification'.trArgs(['${current.taskCount}']),
+      formatBytes: (int bytes) => byte2String(bytes.toDouble()),
+    );
+    await _startNative(
+      title: title,
+      text: text,
+      progress: current.progress,
+      max: current.max,
+      indeterminate: current.indeterminate,
+    );
+    _lastSnapshot = current;
+  }
+
+  DownloadNotificationSnapshot currentSnapshot() {
+    final List<GalleryNotificationProgress> galleries = galleryDownloadService.galleryDownloadInfos.values
+        .where((GalleryDownloadInfo g) => DownloadKeepAlivePolicy.isGalleryStatusInProgress(g.downloadProgress.downloadStatus))
+        .map(
+          (GalleryDownloadInfo g) => GalleryNotificationProgress(
+            curCount: g.downloadProgress.curCount,
+            totalCount: g.downloadProgress.totalCount,
+            bytesPerSecond: g.speedComputer.bytesPerSecond,
+          ),
+        )
+        .toList();
+
+    final List<ArchiveNotificationProgress> archives = archiveDownloadService.archiveDownloadInfos.values
+        .where((ArchiveDownloadInfo info) => DownloadKeepAlivePolicy.isArchiveStatusInProgress(info.archiveStatus))
+        .map(
+          (ArchiveDownloadInfo info) => ArchiveNotificationProgress(
+            downloadedBytes: info.speedComputer.downloadedBytes,
+            totalBytes: info.size,
+            bytesPerSecond: info.speedComputer.bytesPerSecond,
+            phase: DownloadKeepAlivePolicy.archiveNotificationPhase(info.archiveStatus),
+          ),
+        )
+        .toList();
+
+    return DownloadNotificationSnapshot.fromTasks(galleries: galleries, archives: archives);
   }
 
   Future<void> _ensureNotificationPermission() async {
@@ -106,9 +145,21 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
     }
   }
 
-  Future<void> _startNative(String title, String text) async {
+  Future<void> _startNative({
+    required String title,
+    required String text,
+    required int progress,
+    required int max,
+    required bool indeterminate,
+  }) async {
     try {
-      await _channel.invokeMethod('start', <String, String>{'title': title, 'text': text});
+      await _channel.invokeMethod('start', <String, dynamic>{
+        'title': title,
+        'text': text,
+        'progress': progress,
+        'max': max,
+        'indeterminate': indeterminate,
+      });
       if (!_running) {
         log.info('Started Android download keep-alive foreground service');
       }

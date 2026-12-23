@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/download_keep_alive_policy.dart';
+import 'package:jhentai/src/service/download_notification_snapshot.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 
 void main() {
@@ -38,5 +39,14 @@ void main() {
     expect(DownloadKeepAlivePolicy.isArchiveStatusInProgress(ArchiveStatus.paused), isFalse);
     expect(DownloadKeepAlivePolicy.isArchiveStatusInProgress(ArchiveStatus.needReUnlock), isFalse);
     expect(DownloadKeepAlivePolicy.isArchiveStatusInProgress(ArchiveStatus.completed), isFalse);
+  });
+
+  test('archive notification phase maps preparing / downloading / unpacking', () {
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.unlocking), ArchiveNotificationPhase.preparing);
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.parsingDownloadUrl), ArchiveNotificationPhase.preparing);
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.waitingIsolate), ArchiveNotificationPhase.preparing);
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.downloading), ArchiveNotificationPhase.downloading);
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.downloaded), ArchiveNotificationPhase.downloading);
+    expect(DownloadKeepAlivePolicy.archiveNotificationPhase(ArchiveStatus.unpacking), ArchiveNotificationPhase.unpacking);
   });
 }

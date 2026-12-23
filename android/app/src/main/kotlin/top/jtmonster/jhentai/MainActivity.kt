@@ -53,7 +53,17 @@ class MainActivity : FlutterFragmentActivity() {
                 "start" -> {
                     val title = call.argument<String>("title") ?: getString(R.string.download_keep_alive_title)
                     val text = call.argument<String>("text") ?: getString(R.string.download_keep_alive_text)
-                    DownloadKeepAliveService.start(applicationContext, title, text)
+                    val progress = (call.argument<Number>("progress") ?: 0).toInt()
+                    val max = (call.argument<Number>("max") ?: 1000).toInt()
+                    val indeterminate = call.argument<Boolean>("indeterminate") ?: false
+                    DownloadKeepAliveService.start(
+                        applicationContext,
+                        title,
+                        text,
+                        progress,
+                        max,
+                        indeterminate
+                    )
                     result.success(null)
                 }
                 "stop" -> {

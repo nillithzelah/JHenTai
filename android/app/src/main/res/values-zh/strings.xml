@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="download_keep_alive_channel">下载</string>
+    <string name="download_keep_alive_channel_description">保持画廊和归档在后台继续下载</string>
+    <string name="download_keep_alive_title">下载中</string>
+    <string name="download_keep_alive_text">正在下载</string>
+</resources>
