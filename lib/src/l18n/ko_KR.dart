@@ -806,7 +806,7 @@ class ko_KR {
       'downloadTaskConcurrency': '동시 다운로드 수',
       'needRestart': '재시작 필요',
       'speedLimit': '속도 제한',
-      'speedLimitHint': '너무 빠르게 설정하지 마세요',
+      'speedLimitHint': '갤러리 페이지 파싱 속도만 제한하며 이미지 다운로드는 제한하지 않습니다',
       'per': '/ 시간: ',
       'images': '장 ',
       'downloadTimeout': '다운로드 시간 초과',

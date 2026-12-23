@@ -813,7 +813,7 @@ favnote：配對收藏備註
       'needRestart': '需要重啟',
       'downloadTimeout': '單次下載超時時間',
       'speedLimit': '速度限制',
-      'speedLimitHint': '下載太快可能會被限制',
+      'speedLimitHint': '僅限制解析畫廊頁的速度，圖片下載不受此限制。解析太快可能會被限制',
       'per': '每',
       'images': '圖片',
       'downloadAllGalleriesOfSamePriority': '同一優先度時同時下載所有畫廊',

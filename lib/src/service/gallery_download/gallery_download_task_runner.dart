@@ -95,7 +95,7 @@ class _GalleryDownloadTaskRunner {
 
     /// step 3: url has been parsed (DB row exists) => download directly
     if (galleryDownloadInfo.imageAtSync(serialNo) != null) {
-      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo));
+      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
     }
 
     /// step 2: has parsed href => parse url
@@ -235,7 +235,7 @@ class _GalleryDownloadTaskRunner {
       log.download('Parse image url success, index: $serialNo, url: $downloadUrl');
 
       /// Next step: download image
-      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo));
+      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
     };
   }
 
@@ -277,14 +277,21 @@ class _GalleryDownloadTaskRunner {
       }
 
       Response response;
+      final CancelToken imageCancelToken = createImageCancelToken(galleryDownloadInfo.cancelToken);
+      Timer? stallTimer;
       try {
+        stallTimer = armHathStallTimer(imageCancelToken);
         response = await retry(
           () => ehRequest.download(
             url: downloadUrl,
             path: path,
-            receiveTimeout: 3 * 60 * 1000,
-            cancelToken: galleryDownloadInfo.cancelToken,
-            onReceiveProgress: (int count, int total) => galleryDownloadInfo.speedComputer.updateProgress(count, total, serialNo),
+            receiveTimeout: HathImageFetchConsts.stallTimeout.inMilliseconds,
+            cancelToken: imageCancelToken,
+            onReceiveProgress: (int count, int total) {
+              stallTimer?.cancel();
+              stallTimer = armHathStallTimer(imageCancelToken);
+              galleryDownloadInfo.speedComputer.updateProgress(count, total, serialNo);
+            },
           ),
           maxAttempts: _maxRetryTimes,
 
@@ -298,10 +305,12 @@ class _GalleryDownloadTaskRunner {
           onRetry: (e) {
             log.download('Download ${gallery.title} image: $serialNo failed, retry. Reason: ${(e as DioException).errorMsg}. Url:$downloadUrl');
             galleryDownloadInfo.speedComputer.resetProgress(serialNo);
+            stallTimer?.cancel();
+            stallTimer = armHathStallTimer(imageCancelToken);
           },
         );
       } on DioException catch (e) {
-        if (e.type == DioExceptionType.cancel) {
+        if (!shouldReparseImageDownload(galleryCancelled: galleryDownloadInfo.cancelToken.isCancelled, exception: e)) {
           return;
         }
         log.download('Download ${gallery.title} image: $serialNo failed, try re-parse. Reason: ${e.errorMsg}. Url:$downloadUrl');
@@ -310,6 +319,8 @@ class _GalleryDownloadTaskRunner {
         log.download('Download Error, reason: ${e.message}');
         await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message);
         return;
+      } finally {
+        stallTimer?.cancel();
       }
 
       /// what we downloaded is not an valid image

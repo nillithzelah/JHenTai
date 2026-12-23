@@ -816,7 +816,7 @@ class ru_RU {
       'downloadTaskConcurrency': 'Параллельные загрузки',
       'needRestart': 'Требуется перезапуск',
       'speedLimit': 'Ограничение скорости',
-      'speedLimitHint': 'Не качайте слишком быстро',
+      'speedLimitHint': 'Ограничивает только разбор страниц галереи, не загрузку изображений',
       'per': 'за',
       'images': 'изображений',
       'downloadTimeout': 'Тайм-аут загрузки',

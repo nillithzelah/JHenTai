@@ -2,9 +2,6 @@ import 'dart:async';
 
 import 'package:animate_do/animate_do.dart';
 import 'package:extended_image/extended_image.dart';
-
-// ignore: implementation_imports
-import 'package:extended_image_library/src/network/network_image_io.dart' as network_image_io;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -20,6 +17,7 @@ import 'dart:ui' as ui;
 
 import '../service/gallery_download/download_path_resolver.dart';
 import '../service/gallery_download/gallery_download_service.dart';
+import 'hath_network_image_provider.dart';
 
 typedef LoadingProgressWidgetBuilder = Widget Function(double);
 typedef FailedWidgetBuilder = Widget Function(ExtendedImageState state);
@@ -209,8 +207,8 @@ class _EHImageState extends State<EHImage> {
     return ExtendedImage(
       image: ExtendedResizeImage.resizeIfNeeded(
         provider: useGate
-            ? _GateExtendedNetworkImageProvider(url, cache: true, printError: kDebugMode, gate: _gate)
-            : ExtendedNetworkImageProvider(url, cache: true, printError: kDebugMode),
+            ? _GateHathNetworkImageProvider(url, cache: true, printError: kDebugMode, gate: _gate)
+            : HathNetworkImageProvider(url, cache: true, printError: kDebugMode),
         maxBytes: widget.maxBytes,
       ),
       fit: widget.fit,
@@ -528,8 +526,8 @@ class _GateExtendedFileImageProvider extends ExtendedFileImageProvider {
   }
 }
 
-class _GateExtendedNetworkImageProvider extends network_image_io.ExtendedNetworkImageProvider {
-  _GateExtendedNetworkImageProvider(super.url, {super.cache, super.printError, required this.gate});
+class _GateHathNetworkImageProvider extends HathNetworkImageProvider {
+  _GateHathNetworkImageProvider(super.url, {super.cache, super.printError, required this.gate});
 
   final EHImageAnimationGate gate;
 

@@ -187,6 +187,7 @@ abstract class BaseLayout extends StatelessWidget {
   /// failed for online mode
   Widget _failedWidgetBuilder(int index, ExtendedImageState state) {
     log.warning('online image widget build failed', state.lastException);
+    logic.readPageLogic.scheduleAutoReloadFailedOnlineImage(index);
 
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -203,6 +204,7 @@ abstract class BaseLayout extends StatelessWidget {
 
   /// completed for online mode
   Widget? completedWidgetBuilderCallBack(int index, ExtendedImageState state) {
+    logic.readPageLogic.markOnlineImageLoaded(index);
     if (state.extendedImageInfo == null || logic.readPageState.imageContainerSizes[index] != null) {
       return null;
     }
