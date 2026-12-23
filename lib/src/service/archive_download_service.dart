@@ -43,6 +43,7 @@ import '../pages/download/grid/mixin/grid_download_page_service_mixin.dart';
 import '../utils/archive_util.dart';
 import '../utils/file_util.dart';
 import '../utils/snack_util.dart';
+import 'download_activity_hub.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
 import 'jh_service.dart';
@@ -71,6 +72,14 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
   late Worker isolateCountListener;
   late Worker proxyConfigListener;
   late Worker timeoutListener;
+
+  int get activeDownloadCount => archiveDownloadInfos.values.where((info) => info.archiveStatus.isInProgress).length;
+
+  @override
+  void update([List<Object>? ids, bool condition = true]) {
+    super.update(ids, condition);
+    DownloadActivityHub.notify();
+  }
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([downloadSetting, networkSetting]);
@@ -1431,6 +1440,9 @@ enum ArchiveStatus {
   factory ArchiveStatus.fromCode(int code) {
     return ArchiveStatus.values.firstWhere((s) => s.code == code);
   }
+
+  /// Unlocking through unpacking still needs the process alive.
+  bool get isInProgress => code > ArchiveStatus.paused.code && code < ArchiveStatus.completed.code;
 }
 
 enum OldArchiveStatus {

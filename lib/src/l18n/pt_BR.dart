@@ -131,6 +131,7 @@ class pt_BR {
       'statistic': 'Estatística',
       'similar': 'Similar',
       'downloading': "Baixando",
+      'backgroundDownloadNotification': 'Baixando %s tarefa(s) em segundo plano',
       'resume': "Retomar",
       'pause': 'Pausar',
       'finished': 'Finalizado',

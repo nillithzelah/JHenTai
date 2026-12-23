@@ -25,6 +25,24 @@ Future<void> requestStoragePermission() async {
   }
 }
 
+Future<void> requestNotificationPermission() async {
+  if (!GetPlatform.isAndroid) {
+    return;
+  }
+
+  try {
+    final DeviceInfoPlugin deviceInfoPlugin = DeviceInfoPlugin();
+    final AndroidDeviceInfo deviceInfo = await deviceInfoPlugin.androidInfo;
+    if (deviceInfo.version.sdkInt < 33) {
+      return;
+    }
+    final PermissionStatus status = await Permission.notification.request();
+    log.info('Notification permission: $status');
+  } on Exception catch (e) {
+    log.error('Request notification permission failed!', e);
+  }
+}
+
 Future<void> requestAlbumPermission() async {
   bool statuses;
   if (Platform.isAndroid) {

@@ -130,6 +130,7 @@ class ko_KR {
       'statistic': '통계',
       'similar': '비슷한 내용',
       'downloading': "다운로드 중",
+      'backgroundDownloadNotification': '백그라운드에서 %s개 작업 다운로드 중',
       'resume': "이어서 하기",
       'pause': '일시 정지',
       'finished': '완료',

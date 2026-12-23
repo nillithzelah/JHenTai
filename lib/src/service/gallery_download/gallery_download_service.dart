@@ -54,6 +54,7 @@ import '../../pages/download/grid/mixin/grid_download_page_service_mixin.dart';
 import '../../utils/eh_executor.dart';
 import '../../utils/eh_spider_parser.dart';
 import '../../utils/snack_util.dart';
+import '../download_activity_hub.dart';
 import '../jh_service.dart';
 import '../path_service.dart';
 import 'download_path_resolver.dart';
@@ -130,6 +131,15 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   Future<bool> get completed => _completer.future;
 
   Worker? _downloadSettingListener;
+
+  int get activeDownloadCount =>
+      galleryDownloadInfos.values.where((g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading).length;
+
+  @override
+  void update([List<Object>? ids, bool condition = true]) {
+    super.update(ids, condition);
+    DownloadActivityHub.notify();
+  }
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies..add(downloadSetting);
