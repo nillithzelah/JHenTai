@@ -99,7 +99,7 @@ void main() {
       expect(ForkUpdateConsts.releasesPageUrl.contains('jiangtian616'), isFalse);
       expect(isForkReleasesApiUrl(ForkUpdateConsts.releasesApiUrl), isTrue);
       expect(isForkReleasesApiUrl('https://api.github.com/repos/jiangtian616/JHenTai/releases'), isFalse);
-      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-version-update-2026-12-23');
+      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.21-2026-12-23');
     });
 
     test('baked source tag is not treated as a newer remote of itself', () {
@@ -109,7 +109,7 @@ void main() {
           tag: ForkUpdateConsts.sourceReleaseTag,
           publishedAt: '2026-12-23T07:00:00Z',
           assets: [
-            asset(name: 'JHenTai-8.0.18.345-arm64-v8a-quota-ui-version-update.apk'),
+            asset(name: 'JHenTai-8.0.21.348-arm64-v8a-quotaui.apk'),
           ],
         ),
       );
@@ -290,6 +290,41 @@ void main() {
       expect(
         isRemoteNewer(current: currentBackground, latest: older, sourceRelease: source),
         isFalse,
+      );
+    });
+
+    test('phone on quota-ui-version-update sees a later published 8.0.21 release as newer', () {
+      final ForkGithubRelease latest = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 494200001,
+          tag: 'quota-ui-8.0.21-2026-12-23',
+          publishedAt: '2026-12-23T08:00:00Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.21.348-arm64-v8a-quotaui.apk'),
+          ],
+        ),
+      );
+      final ForkGithubRelease source = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 494133792,
+          tag: 'quota-ui-version-update-2026-12-23',
+          publishedAt: '2026-12-23T06:43:34Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.18.345-arm64-v8a-quota-ui-version-update.apk'),
+          ],
+        ),
+      );
+      expect(
+        isRemoteNewer(
+          current: const ForkAppIdentity(
+            versionName: '8.0.20',
+            versionCode: 2347,
+            sourceReleaseTag: 'quota-ui-version-update-2026-12-23',
+          ),
+          latest: latest,
+          sourceRelease: source,
+        ),
+        isTrue,
       );
     });
   });
