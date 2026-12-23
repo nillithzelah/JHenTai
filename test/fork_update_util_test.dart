@@ -99,6 +99,32 @@ void main() {
       expect(ForkUpdateConsts.releasesPageUrl.contains('jiangtian616'), isFalse);
       expect(isForkReleasesApiUrl(ForkUpdateConsts.releasesApiUrl), isTrue);
       expect(isForkReleasesApiUrl('https://api.github.com/repos/jiangtian616/JHenTai/releases'), isFalse);
+      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-version-update-2026-12-23');
+    });
+
+    test('baked source tag is not treated as a newer remote of itself', () {
+      final ForkGithubRelease self = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 1001,
+          tag: ForkUpdateConsts.sourceReleaseTag,
+          publishedAt: '2026-12-23T07:00:00Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.18.345-arm64-v8a-quota-ui-version-update.apk'),
+          ],
+        ),
+      );
+      expect(
+        isRemoteNewer(
+          current: ForkAppIdentity(
+            versionName: '8.0.18',
+            versionCode: 345,
+            sourceReleaseTag: ForkUpdateConsts.sourceReleaseTag,
+          ),
+          latest: self,
+          sourceRelease: self,
+        ),
+        isFalse,
+      );
     });
   });
 

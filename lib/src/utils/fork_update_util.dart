@@ -10,7 +10,7 @@
 ///    parsed from the filename (`JHenTai-8.0.18.345-...`), dotted `versionName`,
 ///    then a `YYYY-MM-DD` suffix on the tag.
 ///
-/// This is intentional: tags like `quota-ui-background-2026-12-23` are not
+/// This is intentional: tags like `quota-ui-version-update-2026-12-23` are not
 /// semver, and `compareVersion('8.0.18', 'quota-ui-2026-12-23')` is meaningless.
 
 class ForkGithubAsset {
