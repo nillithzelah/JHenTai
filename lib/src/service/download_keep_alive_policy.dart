@@ -1,4 +1,5 @@
 import 'archive_download_service.dart';
+import 'download_notification_snapshot.dart';
 import 'gallery_download/gallery_download_service.dart';
 
 /// Pure rules for when Android should keep a foreground service running.
@@ -22,5 +23,15 @@ class DownloadKeepAlivePolicy {
   /// / completed do not.
   static bool isArchiveStatusInProgress(ArchiveStatus status) {
     return status.code > ArchiveStatus.paused.code && status.code < ArchiveStatus.completed.code;
+  }
+
+  static ArchiveNotificationPhase archiveNotificationPhase(ArchiveStatus status) {
+    if (status == ArchiveStatus.unpacking) {
+      return ArchiveNotificationPhase.unpacking;
+    }
+    if (status == ArchiveStatus.downloading || status == ArchiveStatus.downloaded) {
+      return ArchiveNotificationPhase.downloading;
+    }
+    return ArchiveNotificationPhase.preparing;
   }
 }
