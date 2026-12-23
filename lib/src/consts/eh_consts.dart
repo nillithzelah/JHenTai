@@ -82,4 +82,7 @@ class EHConsts {
   static const String desktopWebviewDirectoryName = 'EBWebView';
   
   static const String igneousCookieName = 'igneous';
+
+  /// 24-hour high-resolution image-quota token set by home.php after Unlock Quota.
+  static const String iqCookieName = 'iq';
 }

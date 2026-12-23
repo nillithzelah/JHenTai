@@ -52,13 +52,13 @@ class EHCookieManager extends Interceptor {
   }
 
   @override
-  void onResponse(Response response, ResponseInterceptorHandler handler) {
+  void onResponse(Response response, ResponseInterceptorHandler handler) async {
     try {
-      _saveEHCookies(response);
+      await _saveEHCookies(response);
       handler.next(response);
     } on Exception catch (e, s) {
       final err = DioException(requestOptions: response.requestOptions, error: e, stackTrace: s);
-      return handler.reject(err, true);
+      handler.reject(err, true);
     }
   }
 
@@ -66,6 +66,7 @@ class EHCookieManager extends Interceptor {
     /// https://github.com/Ehviewer-Overhauled/Ehviewer/issues/873
     cookies.removeWhere((cookie) => cookie.name == '__utmp');
     cookies.removeWhere((cookie) => cookie.name == 'igneous' && cookie.value == 'mystery');
+    /// Keep `iq` (unlock-quota token) and every other site cookie, including empty-value replacements.
     await replaceCookies(cookies);
   }
 

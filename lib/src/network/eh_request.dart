@@ -13,6 +13,7 @@ import 'package:jhentai/src/consts/eh_consts.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/exception/eh_site_exception.dart';
 import 'package:jhentai/src/model/gallery_page.dart';
+import 'package:jhentai/src/model/image_limit.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_ip_provider.dart';
 import 'package:jhentai/src/network/eh_timeout_translator.dart';
@@ -896,13 +897,35 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     return _parseResponse(response, parser);
   }
 
-  Future<T> requestResetImageLimit<T>({HtmlParser<T>? parser}) async {
-    Response response = await _postWithErrorHandler(
+  Future<T> requestResetImageLimit<T>({
+    required String actionValue,
+    HtmlParser<T>? parser,
+  }) async {
+    Response response = await _dio.post(
       EHConsts.EHome,
-      data: {
-        'reset_imagelimit': 'Reset Limit',
-      },
+      data: ImageLimit.formBody(actionValue),
+      options: Options(
+        contentType: Headers.formUrlEncodedContentType,
+        followRedirects: false,
+        validateStatus: (status) => status != null && status >= 200 && status < 400,
+      ),
     );
+
+    if (response.data is String && (response.data as String).contains('Insufficient funds.')) {
+      throw EHSiteException(type: EHSiteExceptionType.internalError, message: 'insufficientFunds'.tr);
+    }
+
+    /// Unlock Quota sets the `iq` cookie on the POST (often via 302). Do not follow
+    /// redirects at the HTTP client so the cookie interceptor can persist it first.
+    if (response.statusCode == 302 || response.statusCode == 303 || response.statusCode == 307) {
+      response = await _getWithErrorHandler(EHConsts.EHome);
+    } else {
+      _emitEHExceptionIfFailed(response);
+    }
+
+    if (response.data is String && (response.data as String).contains('Insufficient funds.')) {
+      throw EHSiteException(type: EHSiteExceptionType.internalError, message: 'insufficientFunds'.tr);
+    }
 
     return _parseResponse(response, parser);
   }

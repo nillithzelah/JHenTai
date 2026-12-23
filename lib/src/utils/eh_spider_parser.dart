@@ -38,6 +38,8 @@ import '../model/archive_unlock_result.dart';
 import '../model/detail_page_info.dart';
 import '../model/gallery.dart';
 import '../model/gallery_metadata.dart';
+import '../model/image_limit.dart';
+import 'image_limit_parser.dart';
 import 'byte_util.dart';
 import 'check_util.dart';
 import '../service/log.dart';
@@ -712,25 +714,8 @@ class EHSpiderParser {
     );
   }
 
-  static ({bool isDonator, int? currentConsumption, int? totalLimit, int? resetCost}) homePage2ImageLimit(Headers headers, dynamic data) {
-    Document document = parse(data as String);
-
-    bool isDonator = document.querySelector('.stuffbox > .homebox > form > p > input[value="Reset Quota"]') != null;
-    if (!isDonator) {
-      return (
-        isDonator: isDonator,
-        currentConsumption: null,
-        totalLimit: null,
-        resetCost: null,
-      );
-    }
-
-    return (
-      isDonator: isDonator,
-      currentConsumption: int.parse(document.querySelector('.stuffbox > .homebox > p > strong:nth-child(1)')!.text.replaceAll(',', '')),
-      totalLimit: int.parse(document.querySelector('.stuffbox > .homebox > p > strong:nth-child(3)')!.text.replaceAll(',', '')),
-      resetCost: int.parse(document.querySelector('.stuffbox > .homebox > p:nth-child(3) > strong')!.text.replaceAll(',', '')),
-    );
+  static ImageLimit homePage2ImageLimit(Headers headers, dynamic data) {
+    return ImageLimitParser.parse(data as String);
   }
 
   static ({List<({int number, String name})> tagSets, bool tagSetEnable, Color? tagSetBackgroundColor, List<WatchedTag> tags, String apikey})
