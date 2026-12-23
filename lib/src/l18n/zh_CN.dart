@@ -813,7 +813,7 @@ favnote：匹配收藏备注
       'needRestart': '需要重启',
       'downloadTimeout': '单次下载超时时间',
       'speedLimit': '速度限制',
-      'speedLimitHint': '下载太快可能会被限制',
+      'speedLimitHint': '仅限制解析画廊页的速度，图片下载不受此限制。解析太快可能会被限制',
       'per': '每',
       'images': '图片',
       'downloadAllGalleriesOfSamePriority': '同一优先级下同时下载所有画廊',

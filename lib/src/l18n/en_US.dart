@@ -807,7 +807,7 @@ class en_US {
       'downloadTaskConcurrency': 'Download Concurrency',
       'needRestart': 'Need restart',
       'speedLimit': 'Speed Limit',
-      'speedLimitHint': 'Don\'t download too fast',
+      'speedLimitHint': 'Limits gallery page parsing only, not image downloads. Parsing too fast may get you banned',
       'per': 'per',
       'images': 'images',
       'downloadTimeout': 'Download Timeout',

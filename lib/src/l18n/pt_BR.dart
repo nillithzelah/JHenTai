@@ -808,7 +808,7 @@ class pt_BR {
       'downloadTaskConcurrency': 'Download simultâneo',
       'needRestart': 'Precisa reiniciar',
       'speedLimit': 'Limite de velocidade',
-      'speedLimitHint': 'Não baixar muito rápido',
+      'speedLimitHint': 'Limita só o parse das páginas, não o download das imagens',
       'per': 'por',
       'images': 'imagens',
       'downloadTimeout': 'Tempo limite de download',

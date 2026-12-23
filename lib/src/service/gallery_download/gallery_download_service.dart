@@ -50,6 +50,7 @@ import '../../model/detail_page_info.dart';
 import '../../model/gallery_detail.dart';
 import '../../model/gallery_image.dart';
 import '../../network/eh_request.dart';
+import '../../network/hath_image_fetch.dart';
 import '../../pages/download/grid/mixin/grid_download_page_service_mixin.dart';
 import '../../utils/eh_executor.dart';
 import '../../utils/eh_spider_parser.dart';
@@ -74,7 +75,12 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   final String galleryDownloadSpeedComputerId = 'galleryDownloadSpeedComputerId';
   final String galleryDownloadSuccessId = 'galleryDownloadSuccessId';
 
-  late EHExecutor executor;
+  /// Rate-limited: EH page parse (href + url). Image bytes use [downloadExecutor].
+  late EHExecutor parseExecutor;
+
+  /// Concurrent H@H byte downloads. Not rate-limited — the old shared Rate
+  /// starved image starts at 2/s and mixed parse tasks into the same bucket.
+  late EHExecutor downloadExecutor;
 
   List<String> allGroups = [];
   Map<int, GalleryDownloadInfo> galleryDownloadInfos = {};
@@ -293,9 +299,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       }
       info.downloadProgress.downloadStatus = DownloadStatus.paused;
 
-      for (AsyncTask task in info.tasks) {
-        executor.cancelTask(task);
-      }
+      _cancelGalleryExecutorTasks(info);
       info.tasks.clear();
       info.cancelToken.cancel();
       info.speedComputer.pause();
@@ -357,9 +361,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     downloadProgress.downloadStatus = DownloadStatus.paused;
     update(['$galleryDownloadProgressId::${gallery.gid}']);
 
-    for (AsyncTask task in galleryDownloadInfo.tasks) {
-      executor.cancelTask(task);
-    }
+    _cancelGalleryExecutorTasks(galleryDownloadInfo);
 
     galleryDownloadInfo.tasks.clear();
     galleryDownloadInfo.cancelToken.cancel();
@@ -1060,17 +1062,27 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   void updateExecutor() {
-    executor.concurrency = downloadSetting.downloadTaskConcurrency.value;
-    executor.rate = Rate(downloadSetting.maximum.value, downloadSetting.period.value);
+    parseExecutor.concurrency = _parseExecutorConcurrency;
+    parseExecutor.rate = Rate(downloadSetting.maximum.value, downloadSetting.period.value);
+    downloadExecutor.concurrency = downloadSetting.downloadTaskConcurrency.value;
+  }
+
+  int get _parseExecutorConcurrency {
+    final int setting = downloadSetting.downloadTaskConcurrency.value;
+    const int cap = HathImageFetchConsts.parseExecutorMaxConcurrency;
+    return setting < cap ? setting : cap;
   }
 
   /// start executor
   void _startExecutor() {
     log.debug('start download executor');
 
-    executor = EHExecutor(
-      concurrency: downloadSetting.downloadTaskConcurrency.value,
+    parseExecutor = EHExecutor(
+      concurrency: _parseExecutorConcurrency,
       rate: Rate(downloadSetting.maximum.value, downloadSetting.period.value),
+    );
+    downloadExecutor = EHExecutor(
+      concurrency: downloadSetting.downloadTaskConcurrency.value,
     );
 
     /// Resume gallery whose status is [downloading], order by insertTime
@@ -1082,10 +1094,17 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
   }
 
-  void _submitTask({required int gid, required int priority, required AsyncTask<void> task}) {
+  void _cancelGalleryExecutorTasks(GalleryDownloadInfo info) {
+    for (final AsyncTask task in info.tasks) {
+      parseExecutor.cancelTask(task);
+      downloadExecutor.cancelTask(task);
+    }
+  }
+
+  void _submitTask({required int gid, required int priority, required AsyncTask<void> task, EHExecutor? executor}) {
     galleryDownloadInfos[gid]?.tasks.add(task);
 
-    executor.scheduleTask(priority, task).then((_) => galleryDownloadInfos[gid]?.tasks.remove(task)).onError((e, stackTrace) {
+    (executor ?? parseExecutor).scheduleTask(priority, task).then((_) => galleryDownloadInfos[gid]?.tasks.remove(task)).onError((e, stackTrace) {
       galleryDownloadInfos[gid]?.tasks.remove(task);
       if (e is! CancelException) {
         log.error('Executor exception!', e, stackTrace);
@@ -1102,7 +1121,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   /// Without this gate, a task could be added to [info.tasks] between
   /// pauseAll's `info.tasks.clear()` and the next iteration, becoming an
   /// orphan tracked by the executor but not by [info.tasks] — un-cancelable.
-  void _submitImageTask(GalleryDownloadInfo gallery, int serialNo, AsyncTask<void> Function() taskBuilder) {
+  void _submitImageTask(GalleryDownloadInfo gallery, int serialNo, AsyncTask<void> Function() taskBuilder, {bool isImageBytes = false}) {
     final GalleryDownloadInfo? info = _liveInfoOrSkip(gallery.gid, DownloadStatus.downloading);
     if (info == null) {
       return;
@@ -1111,6 +1130,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       gid: gallery.gid,
       priority: _computeImageTaskPriority(gallery, serialNo),
       task: taskBuilder(),
+      executor: isImageBytes ? downloadExecutor : parseExecutor,
     );
   }
 
