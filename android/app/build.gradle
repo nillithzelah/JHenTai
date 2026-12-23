@@ -46,11 +46,12 @@ android {
     }
 
     defaultConfig {
-        applicationId "top.jtmonster.jhentai"
+        applicationId (project.findProperty('overrideApplicationId') ?: "top.jtmonster.jhentai")
         minSdkVersion 24
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
+        manifestPlaceholders += [appLabel: (project.findProperty('overrideAppLabel') ?: "JHenTai")]
     }
 
     signingConfigs {
@@ -59,6 +60,10 @@ android {
             keyPassword keystoreProperties['keyPassword']
             storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
             storePassword keystoreProperties['storePassword']
+            v1SigningEnabled true
+            v2SigningEnabled true
+            enableV3Signing true
+            enableV4Signing false
         }
     }
 

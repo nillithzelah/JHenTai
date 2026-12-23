@@ -132,6 +132,7 @@ class ru_RU {
       'statistic': 'Статистика',
       'similar': 'Похожие',
       'downloading': "Загрузка",
+      'backgroundDownloadNotification': 'Фоновая загрузка: %s задач',
       'resume': "Возобновить",
       'pause': 'Пауза',
       'finished': 'Завершено',

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="download_keep_alive_channel">Downloads</string>
+    <string name="download_keep_alive_channel_description">Keeps gallery and archive downloads running in the background</string>
+    <string name="download_keep_alive_title">Downloading</string>
+    <string name="download_keep_alive_text">Download in progress</string>
+</resources>

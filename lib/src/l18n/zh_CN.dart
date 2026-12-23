@@ -130,6 +130,7 @@ class zh_CN {
       'statistic': '统计',
       'similar': '相似',
       'downloading': "下载中",
+      'backgroundDownloadNotification': '正在后台下载 %s 个任务',
       'resume': "继续下载",
       'pause': '暂停',
       'finished': '已完成',

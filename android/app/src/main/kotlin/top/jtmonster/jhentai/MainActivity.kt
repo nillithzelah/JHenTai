@@ -16,6 +16,7 @@ import io.flutter.plugins.GeneratedPluginRegistrant
 class MainActivity : FlutterFragmentActivity() {
     private var interceptVolumeEvent = false
     private lateinit var volumeMethodChannel: MethodChannel
+    private lateinit var downloadKeepAliveChannel: MethodChannel
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         GeneratedPluginRegistrant.registerWith(flutterEngine)
@@ -34,6 +35,26 @@ class MainActivity : FlutterFragmentActivity() {
                 result.success(null)
             } else {
                 result.notImplemented()
+            }
+        }
+
+        downloadKeepAliveChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "top.jtmonster.jhentai/download_keep_alive"
+        )
+        downloadKeepAliveChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> {
+                    val title = call.argument<String>("title") ?: getString(R.string.download_keep_alive_title)
+                    val text = call.argument<String>("text") ?: getString(R.string.download_keep_alive_text)
+                    DownloadKeepAliveService.start(applicationContext, title, text)
+                    result.success(null)
+                }
+                "stop" -> {
+                    DownloadKeepAliveService.stop(applicationContext)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
     }
@@ -70,6 +91,9 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         volumeMethodChannel.setMethodCallHandler(null)
+        if (::downloadKeepAliveChannel.isInitialized) {
+            downloadKeepAliveChannel.setMethodCallHandler(null)
+        }
         super.onDestroy()
     }
 }
