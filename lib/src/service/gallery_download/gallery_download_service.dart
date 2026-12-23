@@ -60,6 +60,7 @@ import '../jh_service.dart';
 import '../path_service.dart';
 import 'download_path_resolver.dart';
 import 'eh_image_exception_matcher.dart';
+import 'gallery_download_scheduler.dart';
 
 part 'gallery_download_task_runner.dart';
 part 'gallery_metadata_store.dart';
@@ -301,6 +302,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
       _cancelGalleryExecutorTasks(info);
       info.tasks.clear();
+      info.scheduler.resetQueues();
       info.cancelToken.cancel();
       info.speedComputer.pause();
 
@@ -364,6 +366,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     _cancelGalleryExecutorTasks(galleryDownloadInfo);
 
     galleryDownloadInfo.tasks.clear();
+    galleryDownloadInfo.scheduler.resetQueues();
     galleryDownloadInfo.cancelToken.cancel();
     galleryDownloadInfo.speedComputer.pause();
 
@@ -1694,6 +1697,10 @@ class GalleryDownloadInfo implements Comparable<GalleryDownloadInfo> {
   int thumbnailsCountPerPage;
   List<AsyncTask> tasks;
   CancelToken cancelToken;
+  late final GalleryDownloadScheduler scheduler = GalleryDownloadScheduler(
+    pageCount: pageCount,
+    thumbnailsCountPerPage: thumbnailsCountPerPage,
+  );
   List<GalleryThumbnail?> imageHrefs;
 
   /// Cover image (serialNo == 0), always resident. Loaded at startup from

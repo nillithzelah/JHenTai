@@ -87,24 +87,24 @@ class _GalleryDownloadTaskRunner {
     }
 
     GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
+    final GalleryImageWork work = galleryDownloadInfo.scheduler.nextWork(
+      serialNo: serialNo,
+      downloaded: galleryDownloadInfo.imageAtSync(serialNo)?.downloadStatus == DownloadStatus.downloaded,
+      hasImageUrl: galleryDownloadInfo.imageAtSync(serialNo) != null,
+      hasHref: galleryDownloadInfo.imageHrefs[serialNo] != null,
+      thumbnailsCountPerPage: galleryDownloadInfo.thumbnailsCountPerPage,
+    );
 
-    /// has downloaded this image => nothing to do
-    if (galleryDownloadInfo.imageAtSync(serialNo)?.downloadStatus == DownloadStatus.downloaded) {
-      return;
+    switch (work) {
+      case GalleryImageWork.none:
+        return;
+      case GalleryImageWork.downloadBytes:
+        return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+      case GalleryImageWork.parseImageUrl:
+        return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+      case GalleryImageWork.parseImageHref:
+        _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
     }
-
-    /// step 3: url has been parsed (DB row exists) => download directly
-    if (galleryDownloadInfo.imageAtSync(serialNo) != null) {
-      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
-    }
-
-    /// step 2: has parsed href => parse url
-    if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
-      return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
-    }
-
-    /// step 1: has not parsed href => parse href
-    _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
   }
 
   AsyncTask<void> parseImageHrefTask(int serialNo) {
@@ -114,7 +114,18 @@ class _GalleryDownloadTaskRunner {
       }
 
       GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
+      final GalleryDownloadScheduler scheduler = galleryDownloadInfo.scheduler;
       int requestPageIndex = serialNo ~/ galleryDownloadInfo.thumbnailsCountPerPage;
+
+      /// Leftover duplicate from a thumbs-per-page change: do not fetch again.
+      /// The rate-limit slot is already spent (starts are counted before the
+      /// body runs) — callers must not submit these in the first place.
+      if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
+        scheduler.hrefTaskFinished(requestPageIndex);
+        _fanOutUrlParseForRange(galleryDownloadInfo, 0, gallery.pageCount - 1);
+        _reconsiderMissingHrefs(galleryDownloadInfo);
+        return;
+      }
 
       DetailPageInfo detailPageInfo;
       try {
@@ -144,6 +155,11 @@ class _GalleryDownloadTaskRunner {
       /// For example, default setting is 40, but some galleries' thumbnails has only high quality thumbnails, which results in 20.
       bool thumbnailsCountPerPageChanged = galleryDownloadInfo.thumbnailsCountPerPage != detailPageInfo.thumbnailsCountPerPage;
       galleryDownloadInfo.thumbnailsCountPerPage = detailPageInfo.thumbnailsCountPerPage;
+      if (thumbnailsCountPerPageChanged) {
+        scheduler.onThumbnailsCountPerPageChanged(detailPageInfo.thumbnailsCountPerPage);
+      } else {
+        scheduler.hrefTaskFinished(requestPageIndex);
+      }
 
       for (int i = detailPageInfo.imageNoFrom; i <= detailPageInfo.imageNoTo; i++) {
         galleryDownloadInfo.imageHrefs[i] = detailPageInfo.thumbnails[i - detailPageInfo.imageNoFrom];
@@ -156,12 +172,36 @@ class _GalleryDownloadTaskRunner {
           'Parse image hrefs error, thumbnails count per page is not equal to default setting, parse again. Thumbnails count per page: ${detailPageInfo.thumbnailsCountPerPage}, changed: $thumbnailsCountPerPageChanged',
         );
         await ehRequest.removeCacheByGalleryUrlAndPage(gallery.galleryUrl, requestPageIndex);
-        return _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
+        processImage(serialNo);
+        _fanOutUrlParseForRange(galleryDownloadInfo, detailPageInfo.imageNoFrom, detailPageInfo.imageNoTo);
+        _reconsiderMissingHrefs(galleryDownloadInfo);
+        return;
       }
 
-      /// Next step: parse image url
-      _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+      _fanOutUrlParseForRange(galleryDownloadInfo, detailPageInfo.imageNoFrom, detailPageInfo.imageNoTo);
+      _reconsiderMissingHrefs(galleryDownloadInfo);
     };
+  }
+
+  void _fanOutUrlParseForRange(GalleryDownloadInfo info, int fromInclusive, int toInclusive) {
+    final List<int> serialNos = info.scheduler.serialNosToParseUrl(
+      fromInclusive: fromInclusive,
+      toInclusive: toInclusive,
+      downloaded: (int serialNo) => info.imageAtSync(serialNo)?.downloadStatus == DownloadStatus.downloaded,
+      hasImageUrl: (int serialNo) => info.imageAtSync(serialNo) != null,
+      hasHref: (int serialNo) => info.imageHrefs[serialNo] != null,
+    );
+    for (final int serialNo in serialNos) {
+      _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+    }
+  }
+
+  void _reconsiderMissingHrefs(GalleryDownloadInfo info) {
+    for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
+      if (info.imageHrefs[serialNo] == null) {
+        processImage(serialNo);
+      }
+    }
   }
 
   AsyncTask<void> parseImageUrlTask(int serialNo, {bool reParse = false, String? reloadKey}) {
@@ -171,12 +211,22 @@ class _GalleryDownloadTaskRunner {
       }
 
       GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
+      final GalleryDownloadScheduler scheduler = galleryDownloadInfo.scheduler;
+
+      if (!reParse && galleryDownloadInfo.imageAtSync(serialNo) != null) {
+        scheduler.urlParseFinished(serialNo);
+        if (galleryDownloadInfo.imageAtSync(serialNo)?.downloadStatus != DownloadStatus.downloaded) {
+          return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+        }
+        return;
+      }
 
       /// If this is a update from old gallery, try to copy from existing old image first
       if (gallery.oldVersionGalleryUrl != null) {
         await _service._upgradeMigrator.tryCopyImageInfoFromHref(gallery.oldVersionGalleryUrl!, gallery, serialNo);
 
         if (galleryDownloadInfo.imageAtSync(serialNo) != null) {
+          scheduler.urlParseFinished(serialNo);
           return;
         }
       }
@@ -202,6 +252,7 @@ class _GalleryDownloadTaskRunner {
         return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true));
       } on EHParseException catch (e) {
         log.download('Parse image url error, reason: ${e.message.tr}');
+        scheduler.urlParseFinished(serialNo);
         await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message.tr);
 
         ehRequest.removeCacheByUrl(galleryDownloadInfo.imageHrefs[serialNo]!.replacedMPVHref(serialNo + 1));
@@ -209,6 +260,7 @@ class _GalleryDownloadTaskRunner {
         return;
       } on EHSiteException catch (e) {
         log.download('Parse image url error, reason: ${e.message.tr}');
+        scheduler.urlParseFinished(serialNo);
         await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message.tr);
 
         return;
@@ -233,6 +285,8 @@ class _GalleryDownloadTaskRunner {
       _service.update(['${_service.downloadImageId}::${gallery.gid}::$serialNo', '${_service.downloadImageUrlId}::${gallery.gid}::$serialNo']);
 
       log.download('Parse image url success, index: $serialNo, url: $downloadUrl');
+
+      scheduler.urlParseFinished(serialNo);
 
       /// Next step: download image
       return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
@@ -365,11 +419,13 @@ class _GalleryDownloadTaskRunner {
 
     /// has parsed href => parse url
     if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
+      galleryDownloadInfo.scheduler.markUrlParseQueued(serialNo);
       return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true, reloadKey: reloadKey));
     }
 
     /// has not parsed href => parse href
-    return _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
+    galleryDownloadInfo.scheduler.hrefTaskFinished(serialNo ~/ galleryDownloadInfo.thumbnailsCountPerPage);
+    return processImage(serialNo);
   }
 
   Future<void> tryLoadFromCacheInsteadDownload(GalleryImage image, String downloadUrl, int serialNo, String path) async {
