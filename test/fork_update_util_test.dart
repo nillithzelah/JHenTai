@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/consts/fork_update_consts.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/fork_update_util.dart';
 import 'package:jhentai/src/utils/version_util.dart';
 
@@ -21,6 +22,7 @@ void main() {
     String url = 'https://github.com/nillithzelah/JHenTai/releases/download/x/a.apk',
     int size = 1000,
     String updatedAt = '2026-12-23T05:49:19Z',
+    String? digest,
   }) {
     return {
       'name': name,
@@ -29,6 +31,7 @@ void main() {
       'updated_at': updatedAt,
       'content_type': 'application/vnd.android.package-archive',
       'state': 'uploaded',
+      if (digest != null) 'digest': digest,
     };
   }
 
@@ -99,7 +102,10 @@ void main() {
       expect(ForkUpdateConsts.releasesPageUrl.contains('jiangtian616'), isFalse);
       expect(isForkReleasesApiUrl(ForkUpdateConsts.releasesApiUrl), isTrue);
       expect(isForkReleasesApiUrl('https://api.github.com/repos/jiangtian616/JHenTai/releases'), isFalse);
-      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-version-update-2026-12-23');
+      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.22-2026-12-23');
+      expect(ForkUpdateConsts.domesticCdnHost, 'www.wubug.cc');
+      expect(ForkUpdateConsts.domesticCdnBaseUrl, 'https://www.wubug.cc/dl');
+      expect(ForkUpdateConsts.domesticCdnBaseUrl.contains('://wubug.cc'), isFalse);
     });
 
     test('baked source tag is not treated as a newer remote of itself', () {
@@ -109,15 +115,15 @@ void main() {
           tag: ForkUpdateConsts.sourceReleaseTag,
           publishedAt: '2026-12-23T07:00:00Z',
           assets: [
-            asset(name: 'JHenTai-8.0.18.345-arm64-v8a-quota-ui-version-update.apk'),
+            asset(name: 'JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'),
           ],
         ),
       );
       expect(
         isRemoteNewer(
           current: ForkAppIdentity(
-            versionName: '8.0.18',
-            versionCode: 345,
+            versionName: '8.0.22',
+            versionCode: 2349,
             sourceReleaseTag: ForkUpdateConsts.sourceReleaseTag,
           ),
           latest: self,
@@ -135,6 +141,17 @@ void main() {
       expect(releases.first.tagName, 'quota-ui-background-2026-12-23');
       expect(releases.first.prerelease, isTrue);
       expect(releases.first.assets, hasLength(1));
+    });
+
+    test('parses GitHub asset digest when present', () {
+      final ForkGithubAsset parsed = ForkGithubAsset.fromJson(
+        asset(
+          name: 'JHenTai-8.0.21.348-arm64-v8a-quotaui.apk',
+          digest: 'sha256:453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a',
+        ),
+      );
+      expect(parsed.digest, 'sha256:453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a');
+      expect(parseGithubAssetSha256(parsed.digest), '453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a');
     });
 
     test('throws on GitHub error objects', () {
@@ -292,6 +309,41 @@ void main() {
         isFalse,
       );
     });
+
+    test('phone on 8.0.21 sees a later published 8.0.22 release as newer', () {
+      final ForkGithubRelease latest = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 494300001,
+          tag: 'quota-ui-8.0.22-2026-12-23',
+          publishedAt: '2026-12-23T09:00:00Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'),
+          ],
+        ),
+      );
+      final ForkGithubRelease source = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 494211577,
+          tag: 'quota-ui-8.0.21-2026-12-23',
+          publishedAt: '2026-12-23T07:57:05Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.21.348-arm64-v8a-quotaui.apk'),
+          ],
+        ),
+      );
+      expect(
+        isRemoteNewer(
+          current: const ForkAppIdentity(
+            versionName: '8.0.21',
+            versionCode: 2348,
+            sourceReleaseTag: 'quota-ui-8.0.21-2026-12-23',
+          ),
+          latest: latest,
+          sourceRelease: source,
+        ),
+        isTrue,
+      );
+    });
   });
 
   group('sanitizeApkFileName', () {
@@ -302,6 +354,94 @@ void main() {
       );
       expect(sanitizeApkFileName('../../evil.apk'), 'evil.apk');
       expect(sanitizeApkFileName('not-an-apk.txt'), 'update.apk');
+    });
+  });
+
+  group('domestic CDN download candidates', () {
+    test('builds www.wubug.cc/dl URL from the GitHub APK filename', () {
+      expect(
+        domesticApkUrl('JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'),
+        'https://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+      );
+      expect(domesticApkUrl('../../evil.apk'), 'https://www.wubug.cc/dl/evil.apk');
+      expect(domesticApkUrl('not-an-apk.txt'), isEmpty);
+      expect(isDomesticApkUrl('https://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'), isTrue);
+      expect(isDomesticApkUrl('https://wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'), isFalse);
+      expect(isDomesticApkUrl('http://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'), isFalse);
+      expect(
+        usesDirectConnectionForUpdateUrl('https://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'),
+        isTrue,
+      );
+      expect(
+        usesDirectConnectionForUpdateUrl(
+          'https://github.com/nillithzelah/JHenTai/releases/download/quota-ui-8.0.22-2026-12-23/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+        ),
+        isFalse,
+      );
+    });
+
+    test('domain fronting and default proxy cannot speed up the update APK', () {
+      expect(networkSetting.enableDomainFronting.value, isFalse);
+      expect(networkSetting.proxyType.value, JProxyType.system);
+      for (final String host in <String>[
+        'github.com',
+        'api.github.com',
+        'www.wubug.cc',
+        'wubug.cc',
+      ]) {
+        expect(NetworkSetting.host2IPs.containsKey(host), isFalse);
+      }
+      expect(NetworkSetting.host2IPs.containsKey('e-hentai.org'), isTrue);
+      expect(NetworkSetting.host2IPs.containsKey('exhentai.org'), isTrue);
+    });
+
+    test('prefers domestic copy then GitHub, and never upstream', () {
+      expect(
+        apkDownloadCandidates(
+          fileName: 'JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+          githubUrl:
+              'https://github.com/nillithzelah/JHenTai/releases/download/quota-ui-8.0.22-2026-12-23/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+        ),
+        [
+          'https://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+          'https://github.com/nillithzelah/JHenTai/releases/download/quota-ui-8.0.22-2026-12-23/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+        ],
+      );
+      expect(
+        apkDownloadCandidates(
+          fileName: 'JHenTai-8.0.22.349-arm64-v8a-quotaui.apk',
+          githubUrl: 'https://github.com/jiangtian616/JHenTai/releases/download/v8.0.22/app.apk',
+        ),
+        ['https://www.wubug.cc/dl/JHenTai-8.0.22.349-arm64-v8a-quotaui.apk'],
+      );
+    });
+
+    test('parses GitHub asset digest and rejects mismatched APK payloads', () {
+      expect(
+        parseGithubAssetSha256('sha256:453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a'),
+        '453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a',
+      );
+      expect(parseGithubAssetSha256('md5:abc'), isNull);
+      expect(isAcceptableApkPayload(length: 500), isFalse);
+      expect(isAcceptableApkPayload(length: 30521818, expectedSize: 30521818), isTrue);
+      expect(isAcceptableApkPayload(length: 30521818, expectedSize: 100), isFalse);
+      expect(
+        isAcceptableApkPayload(
+          length: 30521818,
+          expectedSize: 30521818,
+          expectedSha256: '453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a',
+          actualSha256: '453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a',
+        ),
+        isTrue,
+      );
+      expect(
+        isAcceptableApkPayload(
+          length: 30521818,
+          expectedSha256: '453fa431bb93290f65a958e9310dbb5a18c14c4bc3dd06d69e05c633c34beb6a',
+          actualSha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        ),
+        isFalse,
+      );
     });
   });
 }
