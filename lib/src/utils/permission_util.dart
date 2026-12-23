@@ -25,6 +25,26 @@ Future<void> requestStoragePermission() async {
   }
 }
 
+Future<bool> requestInstallPackagesPermission() async {
+  if (!GetPlatform.isAndroid) {
+    return false;
+  }
+
+  try {
+    final DeviceInfoPlugin deviceInfoPlugin = DeviceInfoPlugin();
+    final AndroidDeviceInfo deviceInfo = await deviceInfoPlugin.androidInfo;
+    if (deviceInfo.version.sdkInt < 26) {
+      return true;
+    }
+    final PermissionStatus status = await Permission.requestInstallPackages.request();
+    log.info('Install packages permission: $status');
+    return status.isGranted;
+  } on Exception catch (e) {
+    log.error('Request install packages permission failed!', e);
+    return false;
+  }
+}
+
 Future<void> requestNotificationPermission() async {
   if (!GetPlatform.isAndroid) {
     return;
