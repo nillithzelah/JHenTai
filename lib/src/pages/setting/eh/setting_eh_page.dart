@@ -17,12 +17,13 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import 'dart:io';
 import '../../../exception/eh_site_exception.dart';
+import '../../../model/image_limit.dart';
+import '../../../model/profile.dart';
 import '../../../setting/eh_setting.dart';
 import '../../../service/log.dart';
 import '../../../utils/route_util.dart';
 import '../../../utils/snack_util.dart';
-
-import '../../../model/profile.dart';
+import '../../../widget/eh_alert_dialog.dart';
 
 class SettingEHPage extends StatefulWidget {
   const SettingEHPage({Key? key}) : super(key: key);
@@ -32,10 +33,7 @@ class SettingEHPage extends StatefulWidget {
 }
 
 class _SettingEHPageState extends State<SettingEHPage> {
-  bool isDonator = false;
-  int? currentConsumption;
-  int? totalLimit;
-  int? resetCost;
+  ImageLimit? imageLimit;
 
   LoadingState imageLimitLoadingState = LoadingState.idle;
   LoadingState resetLimitLoadingState = LoadingState.idle;
@@ -175,34 +173,74 @@ class _SettingEHPageState extends State<SettingEHPage> {
   }
 
   Widget _buildImageLimit() {
-    return GestureDetector(
-      onLongPress: resetLimit,
-      child: ListTile(
-        title: Text('imageLimits'.tr),
-        subtitle: LoadingStateIndicator(
-          loadingState: imageLimitLoadingState,
-          loadingWidgetBuilder: () => const Text(''),
-          idleWidgetBuilder: () => const Text(''),
-          errorWidgetSameWithIdle: true,
-          successWidgetBuilder: () => isDonator ? Text('${'resetCost'.tr} $resetCost GP').fadeIn() : Text('isNotDonator'.tr),
-        ),
-        onTap: fetchDataFromHomePage,
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            LoadingStateIndicator(
-              useCupertinoIndicator: true,
-              loadingState: imageLimitLoadingState,
-              indicatorRadius: 10,
-              idleWidgetBuilder: () => const SizedBox(),
-              errorWidgetSameWithIdle: true,
-              successWidgetBuilder: () => isDonator ? Text('$currentConsumption / $totalLimit').fadeIn() : const Text(''),
-            ).marginOnly(right: 4),
-            const Icon(Icons.keyboard_arrow_right),
-          ],
-        ),
+    String subtitle = imageLimitLoadingState == LoadingState.success ? _imageLimitSubtitle() : '';
+    return ListTile(
+      isThreeLine: subtitle.contains('\n'),
+      title: Text('imageLimits'.tr),
+      subtitle: LoadingStateIndicator(
+        loadingState: imageLimitLoadingState,
+        loadingWidgetBuilder: () => const Text(''),
+        idleWidgetBuilder: () => const Text(''),
+        errorWidgetSameWithIdle: true,
+        successWidgetBuilder: () => Text(_imageLimitSubtitle()).fadeIn(),
+      ),
+      onTap: fetchDataFromHomePage,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          LoadingStateIndicator(
+            useCupertinoIndicator: true,
+            loadingState: imageLimitLoadingState,
+            indicatorRadius: 10,
+            idleWidgetBuilder: () => const SizedBox(),
+            errorWidgetSameWithIdle: true,
+          ).marginOnly(right: 4),
+          if (imageLimit?.canSubmitAction == true)
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: resetLimitLoadingState == LoadingState.loading ? null : resetLimit,
+              child: resetLimitLoadingState == LoadingState.loading
+                  ? const CupertinoActivityIndicator()
+                  : Text(_imageLimitActionLabel()),
+            )
+          else
+            const Icon(Icons.refresh),
+        ],
       ),
     );
+  }
+
+  String _imageLimitSubtitle() {
+    ImageLimit? limit = imageLimit;
+    if (limit == null) {
+      return '';
+    }
+
+    List<String> lines = [];
+    if (limit.kind == ImageLimitKind.account && limit.currentConsumption != null && limit.totalLimit != null) {
+      lines.add('${limit.currentConsumption} / ${limit.totalLimit}');
+    } else if (limit.kind == ImageLimitKind.ipRestricted) {
+      lines.add(limit.restrictionMessage ?? 'ipRestrictedShort'.tr);
+    } else if (limit.kind == ImageLimitKind.ip) {
+      lines.add('ipImageQuotaHint'.tr);
+    }
+    if (limit.resetCost != null) {
+      lines.add('${'resetCost'.tr} ${limit.resetCost} GP');
+    }
+    return lines.join('\n');
+  }
+
+  String _imageLimitActionLabel() {
+    if (imageLimit?.isUnlockAction == true) {
+      return 'unlockQuota'.tr;
+    }
+    if (imageLimit?.isResetAction == true) {
+      return 'resetQuota'.tr;
+    }
+    return imageLimit?.actionValue ?? 'resetQuota'.tr;
   }
 
   Widget _buildAssets() {
@@ -255,7 +293,7 @@ class _SettingEHPageState extends State<SettingEHPage> {
       imageLimitLoadingState = LoadingState.loading;
     });
 
-    ({bool isDonator, int? currentConsumption, int? totalLimit, int? resetCost}) result;
+    ImageLimit result;
     try {
       result = await retry(
         () async {
@@ -290,10 +328,7 @@ class _SettingEHPageState extends State<SettingEHPage> {
     log.debug('Fetch image quota success');
 
     setStateSafely(() {
-      isDonator = result.isDonator;
-      currentConsumption = result.currentConsumption;
-      totalLimit = result.totalLimit;
-      resetCost = result.resetCost;
+      imageLimit = result;
       imageLimitLoadingState = LoadingState.success;
     });
   }
@@ -395,7 +430,23 @@ class _SettingEHPageState extends State<SettingEHPage> {
   }
 
   Future<void> resetLimit() async {
+    String? actionValue = imageLimit?.actionValue;
+    if (actionValue == null || actionValue.isEmpty) {
+      return;
+    }
     if (resetLimitLoadingState == LoadingState.loading) {
+      return;
+    }
+
+    bool isUnlock = imageLimit?.isUnlockAction == true;
+    String cost = imageLimit?.resetCost?.toString() ?? '-';
+    bool? confirmed = await Get.dialog(
+      EHDialog(
+        title: isUnlock ? 'unlockQuota'.tr : 'resetQuota'.tr,
+        content: isUnlock ? 'confirmUnlockImageQuota'.trArgs([cost]) : 'confirmResetImageQuota'.trArgs([cost]),
+      ),
+    );
+    if (confirmed != true) {
       return;
     }
 
@@ -404,17 +455,17 @@ class _SettingEHPageState extends State<SettingEHPage> {
     });
 
     try {
-      await ehRequest.requestResetImageLimit();
+      await ehRequest.requestResetImageLimit(actionValue: actionValue);
     } on DioException catch (e) {
       log.error('Reset image quota failed', e.errorMsg);
-      snack('Reset image quota failed'.tr, e.errorMsg ?? '', isShort: false);
+      snack('resetImageQuotaFailed'.tr, e.errorMsg ?? '', isShort: false);
       setStateSafely(() {
         resetLimitLoadingState = LoadingState.error;
       });
       return;
     } on EHSiteException catch (e) {
       log.error('Reset image quota failed', e.message);
-      snack('Reset image quota failed'.tr, e.message, isShort: false);
+      snack('resetImageQuotaFailed'.tr, e.message, isShort: false);
       setStateSafely(() {
         resetLimitLoadingState = LoadingState.error;
       });
