@@ -92,6 +92,27 @@ void main() {
       expect(scheduler.queuedUrlParses, isEmpty);
     });
 
+    test('downloadBytes is submitted once until the task finishes', () {
+      final GalleryDownloadScheduler scheduler =
+          GalleryDownloadScheduler(pageCount: 4, thumbnailsCountPerPage: 40);
+      expect(
+        scheduler.nextWork(
+            serialNo: 0, downloaded: false, hasImageUrl: true, hasHref: true),
+        GalleryImageWork.downloadBytes,
+      );
+      expect(
+        scheduler.nextWork(
+            serialNo: 0, downloaded: false, hasImageUrl: true, hasHref: true),
+        GalleryImageWork.none,
+      );
+      scheduler.downloadTaskFinished(0);
+      expect(
+        scheduler.nextWork(
+            serialNo: 0, downloaded: false, hasImageUrl: true, hasHref: true),
+        GalleryImageWork.downloadBytes,
+      );
+    });
+
     test('pause reset allows resume to queue href pages again', () {
       final GalleryDownloadScheduler scheduler =
           GalleryDownloadScheduler(pageCount: 80, thumbnailsCountPerPage: 40);

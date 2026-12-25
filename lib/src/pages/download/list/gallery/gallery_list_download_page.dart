@@ -439,15 +439,16 @@ class GalleryListDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
     return GetBuilder<GalleryDownloadService>(
       id: '${logic.downloadService.galleryDownloadProgressId}::${gallery.gid}',
       builder: (_) {
-        DownloadStatus downloadStatus = logic.downloadService.galleryDownloadInfos[gallery.gid]!.downloadProgress.downloadStatus;
+        GalleryDownloadProgress downloadProgress = logic.downloadService.galleryDownloadInfos[gallery.gid]!.downloadProgress;
+        DownloadStatus downloadStatus = downloadProgress.downloadStatus;
         return GestureDetector(
           onTap: () {
-            downloadStatus == DownloadStatus.paused
+            downloadProgress.canResume
                 ? logic.downloadService.resumeDownloadGallery(gallery)
                 : logic.downloadService.pauseDownloadGallery(gallery);
           },
           child: Icon(
-            downloadStatus == DownloadStatus.paused
+            downloadProgress.canResume
                 ? Icons.play_arrow
                 : downloadStatus == DownloadStatus.downloading
                     ? Icons.pause
@@ -485,7 +486,7 @@ class GalleryListDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
                 ),
               ],
             ),
-            if (downloadProgress.downloadStatus != DownloadStatus.downloaded)
+            if (!downloadProgress.isFullyCompleted)
               SizedBox(
                 height: 3,
                 child: LinearProgressIndicator(
