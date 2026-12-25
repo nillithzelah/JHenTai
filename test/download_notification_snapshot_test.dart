@@ -153,6 +153,82 @@ void main() {
       expect(snapshot.buildTitle(downloadingLabel: '下载中'), '下载中 · 0 B/s');
     });
 
+    test('stalled downloads do not keep the 下载中 · 0 B/s title', () {
+      final DownloadNotificationSnapshot snapshot = DownloadNotificationSnapshot.fromTasks(
+        galleries: const <GalleryNotificationProgress>[
+          GalleryNotificationProgress(curCount: 615, totalCount: 1020, bytesPerSecond: 0),
+        ],
+        archives: const <ArchiveNotificationProgress>[],
+      ).withPhase(DownloadNotificationPhase.stalled);
+
+      expect(
+        snapshot.buildTitle(downloadingLabel: '下载中', stalledLabel: '已停滞/正在重试'),
+        '已停滞/正在重试 · 0 B/s',
+      );
+    });
+
+    test('quota pause omits the fake 0 B/s speed', () {
+      final DownloadNotificationSnapshot snapshot = DownloadNotificationSnapshot.fromTasks(
+        galleries: const <GalleryNotificationProgress>[
+          GalleryNotificationProgress(curCount: 615, totalCount: 1020, bytesPerSecond: 0),
+        ],
+        archives: const <ArchiveNotificationProgress>[],
+      ).withPhase(DownloadNotificationPhase.quotaPaused);
+
+      expect(
+        snapshot.buildTitle(
+          downloadingLabel: '下载中',
+          quotaPausedLabel: '配额受限已暂停',
+        ),
+        '配额受限已暂停',
+      );
+    });
+
+    test('resolvePhase stays downloading while URL parse is busy at 0 B/s', () {
+      expect(
+        DownloadNotificationSnapshot.resolvePhase(
+          quotaPaused: false,
+          taskCount: 1,
+          bytesPerSecond: 0,
+          parseBusy: 4,
+          downloadBusy: 0,
+          now: DateTime.utc(2026, 12, 25, 14, 33),
+          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
+        ),
+        DownloadNotificationPhase.downloading,
+      );
+    });
+
+    test('resolvePhase is stalled when hung downloads sit at 0 B/s', () {
+      expect(
+        DownloadNotificationSnapshot.resolvePhase(
+          quotaPaused: false,
+          taskCount: 1,
+          bytesPerSecond: 0,
+          parseBusy: 0,
+          downloadBusy: 6,
+          now: DateTime.utc(2026, 12, 25, 14, 33),
+          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
+        ),
+        DownloadNotificationPhase.stalled,
+      );
+    });
+
+    test('resolvePhase is quotaPaused even with leftover page counts', () {
+      expect(
+        DownloadNotificationSnapshot.resolvePhase(
+          quotaPaused: true,
+          taskCount: 1,
+          bytesPerSecond: 0,
+          parseBusy: 0,
+          downloadBusy: 0,
+          now: DateTime.utc(2026, 12, 25, 14, 33),
+          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
+        ),
+        DownloadNotificationPhase.quotaPaused,
+      );
+    });
+
     test('identical payloads are detected so the native side is not spammed', () {
       DownloadNotificationSnapshot build() => DownloadNotificationSnapshot.fromTasks(
             galleries: const <GalleryNotificationProgress>[

@@ -24,6 +24,7 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
   bool _running = false;
   bool _requestingNotificationPermission = false;
   DownloadNotificationSnapshot? _lastSnapshot;
+  DateTime? _lastByteAt;
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies
@@ -55,7 +56,7 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
     }
 
     final DownloadNotificationSnapshot snapshot = currentSnapshot();
-    final bool shouldRun = snapshot.taskCount > 0;
+    final bool shouldRun = _shouldKeepForeground(snapshot);
 
     if (shouldRun && !_running) {
       _debounce?.cancel();
@@ -75,10 +76,11 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
     }
 
     final DownloadNotificationSnapshot current = snapshot ?? currentSnapshot();
-    final bool shouldRun = current.taskCount > 0;
+    final bool shouldRun = _shouldKeepForeground(current);
 
     if (!shouldRun) {
       _lastSnapshot = null;
+      _lastByteAt = null;
       if (_running) {
         await _stopNative();
       }
@@ -91,7 +93,11 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
       return;
     }
 
-    final String title = current.buildTitle(downloadingLabel: 'downloading'.tr);
+    final String title = current.buildTitle(
+      downloadingLabel: 'downloading'.tr,
+      stalledLabel: 'downloadNotificationStalled'.tr,
+      quotaPausedLabel: 'downloadNotificationQuotaPaused'.tr,
+    );
     final String text = current.buildText(
       tasksLabel: 'backgroundDownloadNotification'.trArgs(['${current.taskCount}']),
       formatBytes: (int bytes) => byte2String(bytes.toDouble()),
@@ -106,9 +112,22 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
     _lastSnapshot = current;
   }
 
+  bool _shouldKeepForeground(DownloadNotificationSnapshot snapshot) {
+    return DownloadKeepAlivePolicy.shouldKeepAlive(
+      galleryDownloadingCount: snapshot.galleryCount,
+      archiveInProgressCount: snapshot.archiveCount,
+      quotaPaused: snapshot.phase == DownloadNotificationPhase.quotaPaused,
+    );
+  }
+
   DownloadNotificationSnapshot currentSnapshot() {
+    final bool quotaPaused = galleryDownloadService.quotaLimited;
     final List<GalleryNotificationProgress> galleries = galleryDownloadService.galleryDownloadInfos.values
-        .where((GalleryDownloadInfo g) => DownloadKeepAlivePolicy.isGalleryStatusInProgress(g.downloadProgress.downloadStatus))
+        .where((GalleryDownloadInfo g) {
+          final DownloadStatus status = g.downloadProgress.downloadStatus;
+          return DownloadKeepAlivePolicy.isGalleryStatusInProgress(status) ||
+              (quotaPaused && status == DownloadStatus.paused);
+        })
         .map(
           (GalleryDownloadInfo g) => GalleryNotificationProgress(
             curCount: g.downloadProgress.curCount,
@@ -130,7 +149,34 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
         )
         .toList();
 
-    return DownloadNotificationSnapshot.fromTasks(galleries: galleries, archives: archives);
+    final DownloadNotificationSnapshot snapshot = DownloadNotificationSnapshot.fromTasks(
+      galleries: galleries,
+      archives: archives,
+    );
+    if (snapshot.bytesPerSecond > 0) {
+      _lastByteAt = DateTime.now();
+    } else if (_lastByteAt == null && snapshot.taskCount > 0) {
+      _lastByteAt = DateTime.now();
+    }
+
+    int parseBusy = 0;
+    int downloadBusy = 0;
+    try {
+      parseBusy = galleryDownloadService.parseExecutor.runningCount + galleryDownloadService.parseExecutor.waitingCount;
+      downloadBusy = galleryDownloadService.downloadExecutor.runningCount + galleryDownloadService.downloadExecutor.waitingCount;
+    } catch (_) {}
+
+    return snapshot.withPhase(
+      DownloadNotificationSnapshot.resolvePhase(
+        quotaPaused: quotaPaused,
+        taskCount: snapshot.taskCount,
+        bytesPerSecond: snapshot.bytesPerSecond,
+        parseBusy: parseBusy,
+        downloadBusy: downloadBusy,
+        now: DateTime.now(),
+        lastByteAt: _lastByteAt,
+      ),
+    );
   }
 
   Future<void> _ensureNotificationPermission() async {

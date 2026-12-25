@@ -130,6 +130,8 @@ class zh_TW {
       'statistic': '統計',
       'similar': '相似',
       'downloading': "下載中",
+      'downloadNotificationStalled': '已停滯/正在重試',
+      'downloadNotificationQuotaPaused': '配額受限已暫停',
       'backgroundDownloadNotification': '正在背景下載 %s 個任務',
       'resume': "繼續下載",
       'pause': '暫停',

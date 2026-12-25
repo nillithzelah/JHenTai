@@ -131,6 +131,8 @@ class pt_BR {
       'statistic': 'Estatística',
       'similar': 'Similar',
       'downloading': "Baixando",
+      'downloadNotificationStalled': 'Parado / tentando de novo',
+      'downloadNotificationQuotaPaused': 'Cota limitada, pausado',
       'backgroundDownloadNotification': 'Baixando %s tarefa(s) em segundo plano',
       'resume': "Retomar",
       'pause': 'Pausar',
