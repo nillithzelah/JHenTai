@@ -176,6 +176,10 @@ class _GalleryDownloadTaskRunner {
         return;
       }
 
+      /// The page arrived: that is progress for the watchdog, which otherwise
+      /// only sees finished downloads and would cut a slow-but-working parse.
+      gallery.markProgress();
+
       /// some gallery's [thumbnailsCountPerPage] is not equal to default setting, we need to compute and update it.
       /// For example, default setting is 40, but some galleries' thumbnails has only high quality thumbnails, which results in 20.
       bool thumbnailsCountPerPageChanged = galleryDownloadInfo.thumbnailsCountPerPage != detailPageInfo.thumbnailsCountPerPage;
@@ -335,6 +339,10 @@ class _GalleryDownloadTaskRunner {
         return;
       }
 
+      /// A parsed URL is progress too (see [parseImageHrefTask]): a gallery
+      /// re-parsing hundreds of pages shows 0 B/s for minutes while working.
+      galleryDownloadInfo.markProgress();
+
       /// Business layer: pick which URL to actually download from based on the
       /// gallery's `downloadOriginalImage` flag. The parser fills both `url`
       /// (regular) and `originalImageUrl` (original); the model itself has no
@@ -434,6 +442,10 @@ class _GalleryDownloadTaskRunner {
               stallTimer?.cancel();
               stallTimer = armHathStallTimer(imageCancelToken);
               galleryDownloadInfo.speedComputer.updateProgress(count, total, serialNo);
+              /// Progress as it happens, not only where the watchdog's 15 s
+              /// tick happens to sample a non-zero speed: a slow node that
+              /// sends one chunk every few seconds is still making progress.
+              galleryDownloadInfo.markProgress();
             },
           ),
           maxAttempts: _maxRetryTimes,
@@ -520,6 +532,13 @@ class _GalleryDownloadTaskRunner {
 
     log.download('Reparse image url, gid=${gallery.gid} serialNo=$serialNo');
     String? reloadKey = galleryDownloadInfo.imageAtSync(serialNo)?.reloadKey;
+
+    /// The attempt that led here may have left an empty file. Remove it while
+    /// the image row — and with it the path — is still known: once the row is
+    /// cleared the watchdog can no longer see the leftover, so it would stay
+    /// on disk for good (2026-12-25, real device).
+    _service._deleteZeroByteResidue(gallery, galleryDownloadInfo.imageAtSync(serialNo), serialNo);
+
     galleryDownloadInfo.clearImage(serialNo);
     await GalleryImageDao.deleteImage(gallery.gid, serialNo);
 

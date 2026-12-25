@@ -183,68 +183,167 @@ void main() {
         '配额受限已暂停',
       );
     });
+  });
 
-    test('resolvePhase stays downloading while URL parse is busy at 0 B/s', () {
+  group('stalled phase', () {
+    final DateTime lastProgress = DateTime.utc(2026, 12, 25, 14, 32);
+
+    DownloadNotificationPhase phaseAt(
+      DateTime now, {
+      bool noProgressYet = false,
+      int bytesPerSecond = 0,
+      int taskCount = 1,
+      bool quotaPaused = false,
+    }) {
+      return DownloadNotificationSnapshot.resolvePhase(
+        quotaPaused: quotaPaused,
+        taskCount: taskCount,
+        bytesPerSecond: bytesPerSecond,
+        now: now,
+        lastProgressAt: noProgressYet ? null : lastProgress,
+      );
+    }
+
+    test('stays downloading inside the grace window at 0 B/s', () {
       expect(
-        DownloadNotificationSnapshot.resolvePhase(
-          quotaPaused: false,
-          taskCount: 1,
-          bytesPerSecond: 0,
-          parseBusy: 4,
-          downloadBusy: 0,
-          now: DateTime.utc(2026, 12, 25, 14, 33),
-          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
-        ),
+        phaseAt(lastProgress.add(const Duration(seconds: 10))),
         DownloadNotificationPhase.downloading,
       );
     });
 
-    test('resolvePhase is stalled when hung downloads sit at 0 B/s', () {
+    test('is stalled once nothing moved for the stall window, however busy the executors are', () {
+      // 2026-12-25, real device: three galleries, 621/1020 pages, 0 B/s for
+      // 9+ minutes, and the shade kept saying "下载中 · 0 B/s". A busy URL
+      // parse executor used to hold the row in "downloading" for ever.
       expect(
-        DownloadNotificationSnapshot.resolvePhase(
-          quotaPaused: false,
-          taskCount: 1,
-          bytesPerSecond: 0,
-          parseBusy: 0,
-          downloadBusy: 6,
-          now: DateTime.utc(2026, 12, 25, 14, 33),
-          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
-        ),
+        phaseAt(lastProgress.add(DownloadNotificationSnapshot.stallVisibleAfter)),
+        DownloadNotificationPhase.stalled,
+      );
+      expect(
+        phaseAt(lastProgress.add(const Duration(minutes: 9))),
         DownloadNotificationPhase.stalled,
       );
     });
 
-    test('resolvePhase is quotaPaused even with leftover page counts', () {
+    test('flowing bytes are never stalled', () {
       expect(
-        DownloadNotificationSnapshot.resolvePhase(
-          quotaPaused: true,
-          taskCount: 1,
-          bytesPerSecond: 0,
-          parseBusy: 0,
-          downloadBusy: 0,
-          now: DateTime.utc(2026, 12, 25, 14, 33),
-          lastByteAt: DateTime.utc(2026, 12, 25, 14, 32),
-        ),
-        DownloadNotificationPhase.quotaPaused,
+        phaseAt(lastProgress.add(const Duration(minutes: 9)), bytesPerSecond: 1280),
+        DownloadNotificationPhase.downloading,
       );
     });
 
-    test('identical payloads are detected so the native side is not spammed', () {
-      DownloadNotificationSnapshot build() => DownloadNotificationSnapshot.fromTasks(
-            galleries: const <GalleryNotificationProgress>[
-              GalleryNotificationProgress(curCount: 1, totalCount: 2, bytesPerSecond: 100),
-            ],
-            archives: const <ArchiveNotificationProgress>[],
-          );
+    test('no recorded progress time yet means downloading', () {
+      expect(
+        phaseAt(lastProgress, noProgressYet: true),
+        DownloadNotificationPhase.downloading,
+      );
+    });
 
-      expect(build().samePayload(build()), isTrue);
-      final DownloadNotificationSnapshot moved = DownloadNotificationSnapshot.fromTasks(
-        galleries: const <GalleryNotificationProgress>[
-          GalleryNotificationProgress(curCount: 2, totalCount: 2, bytesPerSecond: 100),
-        ],
+    test('no tasks and quota pause come first', () {
+      expect(
+        phaseAt(lastProgress.add(const Duration(minutes: 9)), taskCount: 0),
+        DownloadNotificationPhase.downloading,
+      );
+      expect(
+        phaseAt(lastProgress.add(const Duration(minutes: 9)), quotaPaused: true),
+        DownloadNotificationPhase.quotaPaused,
+      );
+    });
+  });
+
+  group('DownloadProgressTracker', () {
+    final DateTime t0 = DateTime.utc(2026, 12, 25, 16, 12);
+    const Duration window = DownloadNotificationSnapshot.stallVisibleAfter;
+
+    DownloadNotificationSnapshot stuck({int bytesPerSecond = 0}) =>
+        DownloadNotificationSnapshot.fromTasks(
+          galleries: <GalleryNotificationProgress>[
+            GalleryNotificationProgress(curCount: 621, totalCount: 1020, bytesPerSecond: bytesPerSecond),
+          ],
+          archives: const <ArchiveNotificationProgress>[],
+        );
+
+    DownloadNotificationSnapshot withPages(int curCount) => DownloadNotificationSnapshot.fromTasks(
+          galleries: <GalleryNotificationProgress>[
+            GalleryNotificationProgress(curCount: curCount, totalCount: 1020, bytesPerSecond: 0),
+          ],
+          archives: const <ArchiveNotificationProgress>[],
+        );
+
+    DownloadNotificationPhase phaseOf(DownloadProgressTracker tracker, DateTime now) =>
+        DownloadNotificationSnapshot.resolvePhase(
+          quotaPaused: false,
+          taskCount: 1,
+          bytesPerSecond: 0,
+          now: now,
+          lastProgressAt: tracker.lastProgressAt,
+        );
+
+    test('a hung executor at 0 B/s goes stalled even though its tasks stay tracked', () {
+      final DownloadProgressTracker tracker = DownloadProgressTracker();
+      expect(tracker.observe(stuck(), t0), t0, reason: 'a new task opens a grace window');
+
+      for (int second = 5; second <= 600; second += 5) {
+        tracker.observe(stuck(), t0.add(Duration(seconds: second)));
+      }
+
+      expect(tracker.lastProgressAt, t0, reason: 'nothing moved, so the progress time never advanced');
+      expect(phaseOf(tracker, t0.add(const Duration(minutes: 10))), DownloadNotificationPhase.stalled);
+    });
+
+    test('flowing bytes keep the progress time fresh', () {
+      final DownloadProgressTracker tracker = DownloadProgressTracker();
+      tracker.observe(stuck(), t0);
+      final DateTime t1 = t0.add(const Duration(seconds: 10));
+      expect(tracker.observe(stuck(bytesPerSecond: 2048), t1), t1);
+
+      expect(phaseOf(tracker, t1.add(window - const Duration(seconds: 1))), DownloadNotificationPhase.downloading);
+      expect(phaseOf(tracker, t1.add(window)), DownloadNotificationPhase.stalled,
+          reason: 'the speed drops back to 0 when the last image finishes');
+    });
+
+    test('a page finishing between two image downloads counts as progress', () {
+      final DownloadProgressTracker tracker = DownloadProgressTracker();
+      tracker.observe(stuck(), t0);
+      final DateTime t1 = t0.add(const Duration(seconds: 8));
+      expect(tracker.observe(withPages(622), t1), t1);
+
+      expect(phaseOf(tracker, t1.add(const Duration(seconds: 15))), DownloadNotificationPhase.downloading);
+      expect(phaseOf(tracker, t1.add(window)), DownloadNotificationPhase.stalled);
+    });
+
+    test('archive byte growth counts as progress too', () {
+      final DownloadProgressTracker tracker = DownloadProgressTracker();
+      DownloadNotificationSnapshot archive(int downloadedBytes) => DownloadNotificationSnapshot.fromTasks(
+            galleries: const <GalleryNotificationProgress>[],
+            archives: <ArchiveNotificationProgress>[
+              ArchiveNotificationProgress(
+                downloadedBytes: downloadedBytes,
+                totalBytes: 1000,
+                bytesPerSecond: 0,
+                phase: ArchiveNotificationPhase.downloading,
+              ),
+            ],
+          );
+      tracker.observe(archive(100), t0);
+      expect(tracker.observe(archive(100), t0.add(const Duration(seconds: 5))), t0);
+      expect(tracker.observe(archive(300), t0.add(const Duration(seconds: 9))), t0.add(const Duration(seconds: 9)));
+    });
+
+    test('no running tasks resets, so the next task starts a fresh window', () {
+      final DownloadProgressTracker tracker = DownloadProgressTracker();
+      tracker.observe(stuck(), t0);
+      final DownloadNotificationSnapshot idle = DownloadNotificationSnapshot.fromTasks(
+        galleries: const <GalleryNotificationProgress>[],
         archives: const <ArchiveNotificationProgress>[],
       );
-      expect(build().samePayload(moved), isFalse);
+      expect(tracker.observe(idle, t0.add(const Duration(seconds: 1))), isNull);
+      expect(tracker.lastProgressAt, isNull);
+
+      final DateTime later = t0.add(const Duration(minutes: 30));
+      expect(tracker.observe(stuck(), later), later);
+      expect(phaseOf(tracker, later.add(const Duration(seconds: 3))), DownloadNotificationPhase.downloading,
+          reason: 'the old stall must not leak into the new task');
     });
   });
 

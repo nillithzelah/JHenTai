@@ -19,12 +19,19 @@ DownloadKeepAliveService downloadKeepAliveService = DownloadKeepAliveService();
 class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   static const MethodChannel _channel = MethodChannel('top.jtmonster.jhentai/download_keep_alive');
 
+  /// The shade is re-evaluated on its own clock, not only when a download
+  /// service happens to report. A hung executor reports nothing for minutes,
+  /// yet the row still has to switch to "stalled" once
+  /// [DownloadNotificationSnapshot.stallVisibleAfter] has passed.
+  static const Duration _refreshInterval = Duration(seconds: 5);
+
   Timer? _debounce;
+  Timer? _refreshTimer;
   bool _ready = false;
   bool _running = false;
   bool _requestingNotificationPermission = false;
   DownloadNotificationSnapshot? _lastSnapshot;
-  DateTime? _lastByteAt;
+  final DownloadProgressTracker _progress = DownloadProgressTracker();
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies
@@ -80,19 +87,23 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
 
     if (!shouldRun) {
       _lastSnapshot = null;
-      _lastByteAt = null;
+      _progress.reset();
+      _stopRefreshTimer();
       if (_running) {
         await _stopNative();
       }
       return;
     }
 
-    await _ensureNotificationPermission();
-
+    /// Unchanged row on a running service: nothing to post, and no need to ask
+    /// for the notification permission again either (it is asked per post).
     if (_running && _lastSnapshot?.samePayload(current) == true) {
       return;
     }
 
+    await _ensureNotificationPermission();
+
+    final DownloadNotificationPhase? previousPhase = _lastSnapshot?.phase;
     final String title = current.buildTitle(
       downloadingLabel: 'downloading'.tr,
       stalledLabel: 'downloadNotificationStalled'.tr,
@@ -110,6 +121,10 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
       indeterminate: current.indeterminate,
     );
     _lastSnapshot = current;
+    if (previousPhase != current.phase) {
+      _logPhase(previousPhase, current);
+    }
+    _startRefreshTimer();
   }
 
   bool _shouldKeepForeground(DownloadNotificationSnapshot snapshot) {
@@ -153,30 +168,56 @@ class DownloadKeepAliveService with JHLifeCircleBeanErrorCatch implements JHLife
       galleries: galleries,
       archives: archives,
     );
-    if (snapshot.bytesPerSecond > 0) {
-      _lastByteAt = DateTime.now();
-    } else if (_lastByteAt == null && snapshot.taskCount > 0) {
-      _lastByteAt = DateTime.now();
-    }
 
-    int parseBusy = 0;
-    int downloadBusy = 0;
-    try {
-      parseBusy = galleryDownloadService.parseExecutor.runningCount + galleryDownloadService.parseExecutor.waitingCount;
-      downloadBusy = galleryDownloadService.downloadExecutor.runningCount + galleryDownloadService.downloadExecutor.waitingCount;
-    } catch (_) {}
-
+    final DateTime now = DateTime.now();
     return snapshot.withPhase(
       DownloadNotificationSnapshot.resolvePhase(
         quotaPaused: quotaPaused,
         taskCount: snapshot.taskCount,
         bytesPerSecond: snapshot.bytesPerSecond,
-        parseBusy: parseBusy,
-        downloadBusy: downloadBusy,
-        now: DateTime.now(),
-        lastByteAt: _lastByteAt,
+        now: now,
+        lastProgressAt: _progress.observe(snapshot, now),
       ),
     );
+  }
+
+  /// The row is only re-posted when its payload changes, so the switch to
+  /// "stalled" needs a sync that nobody else triggers: poll while running.
+  void _startRefreshTimer() {
+    _refreshTimer ??= Timer.periodic(_refreshInterval, (_) => unawaited(sync()));
+  }
+
+  void _stopRefreshTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+  }
+
+  /// Phase changes go to the standard log, not verbose-only download logging
+  /// (2026-12-25: a real device sat at "downloading · 0 B/s" and the log held
+  /// no line saying what the executors were doing). Only on transitions, so it
+  /// cannot spam. No titles, no URLs.
+  void _logPhase(DownloadNotificationPhase? from, DownloadNotificationSnapshot snapshot) {
+    final String pages = '${snapshot.galleryCurCount}/${snapshot.galleryTotalCount}';
+    final String lastProgress = _progress.lastProgressAt == null
+        ? 'never moved'
+        : 'last moved ${DateTime.now().difference(_progress.lastProgressAt!).inSeconds}s ago';
+    final String detail =
+        '${snapshot.taskCount} task(s), $pages pages, ${snapshot.formattedSpeed}, $lastProgress | $_executorSummary()';
+    final String transition = '${from?.name ?? 'start'} -> ${snapshot.phase.name}';
+
+    if (snapshot.phase == DownloadNotificationPhase.stalled) {
+      log.warning('Download notification stalled ($transition): $detail');
+      return;
+    }
+    log.info('Download notification ($transition): $detail');
+  }
+
+  String _executorSummary() {
+    try {
+      return galleryDownloadService.executorSummary();
+    } catch (_) {
+      return 'executors: not started';
+    }
   }
 
   Future<void> _ensureNotificationPermission() async {
