@@ -62,6 +62,8 @@ import 'download_path_resolver.dart';
 import 'eh_image_exception_matcher.dart';
 import 'gallery_download_completion.dart';
 import 'gallery_download_scheduler.dart';
+import 'gallery_download_watchdog.dart';
+import '../../utils/sqlite_exception_util.dart';
 
 part 'gallery_download_task_runner.dart';
 part 'gallery_metadata_store.dart';
@@ -139,6 +141,13 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   Future<bool> get completed => _completer.future;
 
   Worker? _downloadSettingListener;
+  Timer? _downloadWatchdogTimer;
+
+  /// True after a 509 / image-quota site error until the user resumes.
+  bool quotaLimited = false;
+
+  final Map<int, int> _watchdogRecoveryCount = <int, int>{};
+  final Map<int, DateTime> _watchdogLastRecoveryAt = <int, DateTime>{};
 
   int get activeDownloadCount =>
       galleryDownloadInfos.values.where((g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading).length;
@@ -183,6 +192,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   void onClose() {
     super.onClose();
 
+    _downloadWatchdogTimer?.cancel();
     _downloadSettingListener?.dispose();
   }
 
@@ -209,18 +219,38 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   Future<void> _startDownloadTask(GalleryDownloadInfo info) async {
+    _invalidateInFlightPipeline(info);
+    final int epoch = info.pipelineEpoch;
     info.speedComputer.start();
-    info.scheduler.resetQueues();
+    info.markProgress();
+    _watchdogRecoveryCount.remove(info.gid);
+    _watchdogLastRecoveryAt.remove(info.gid);
+    quotaLimited = false;
 
     /// Pre-load full images so synchronous reads during download (e.g.
     /// `_downloadImageTask` reading `image.url`) work without per-call awaits.
     await info.ensureImagesLoaded();
+
+    if (info.pipelineEpoch != epoch || _taskHasBeenPausedOrRemoved(info)) {
+      return;
+    }
 
     _submitTask(
       gid: info.gid,
       priority: _computeGalleryTaskPriority(info),
       task: _GalleryDownloadTaskRunner(this, info).downloadGalleryTask(),
     );
+  }
+
+  /// Drop waiting executor tasks and scheduler locks so a second start /
+  /// watchdog recovery cannot UNIQUE-insert or leak slots against the old
+  /// pipeline. In-flight tasks see [GalleryDownloadInfo.pipelineEpoch] change
+  /// and skip their `finished` callbacks.
+  void _invalidateInFlightPipeline(GalleryDownloadInfo info) {
+    info.pipelineEpoch++;
+    _cancelGalleryExecutorTasks(info);
+    info.tasks.clear();
+    info.scheduler.resetQueues();
   }
 
   /// Convert a [GalleryDownloadRequest] BO to the DB-row shape for internal
@@ -302,9 +332,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       }
       info.downloadProgress.downloadStatus = DownloadStatus.paused;
 
-      _cancelGalleryExecutorTasks(info);
-      info.tasks.clear();
-      info.scheduler.resetQueues();
+      _invalidateInFlightPipeline(info);
       info.cancelToken.cancel();
       info.speedComputer.pause();
 
@@ -365,10 +393,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     downloadProgress.downloadStatus = DownloadStatus.paused;
     update(['$galleryDownloadProgressId::${gallery.gid}']);
 
-    _cancelGalleryExecutorTasks(galleryDownloadInfo);
-
-    galleryDownloadInfo.tasks.clear();
-    galleryDownloadInfo.scheduler.resetQueues();
+    _invalidateInFlightPipeline(galleryDownloadInfo);
     galleryDownloadInfo.cancelToken.cancel();
     galleryDownloadInfo.speedComputer.pause();
 
@@ -450,6 +475,10 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     /// can't reuse
     galleryDownloadInfo.cancelToken = CancelToken();
     galleryDownloadInfo.speedComputer.start();
+    galleryDownloadInfo.markProgress();
+    _watchdogRecoveryCount.remove(gallery.gid);
+    _watchdogLastRecoveryAt.remove(gallery.gid);
+    quotaLimited = false;
     galleryDownloadInfo.scheduler.resetQueues();
 
     /// Mirror the pause-time batch write: flip persisted `paused` rows back to
@@ -1134,6 +1163,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       concurrency: downloadSetting.downloadTaskConcurrency.value,
     );
 
+    _downloadWatchdogTimer?.cancel();
+    _downloadWatchdogTimer = Timer.periodic(GalleryDownloadWatchdog.checkInterval, (_) {
+      unawaited(_runDownloadWatchdog());
+    });
+
     /// Resume gallery whose status is [downloading], order by insertTime
     for (GalleryDownloadInfo g in galleries) {
       if (g.downloadProgress.downloadStatus == DownloadStatus.downloading) {
@@ -1157,6 +1191,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       galleryDownloadInfos[gid]?.tasks.remove(task);
       if (e is! CancelException) {
         log.error('Executor exception!', e, stackTrace);
+        log.download('Executor task failed gid=$gid type=${e.runtimeType}');
         log.uploadError(e);
       }
       return null;
@@ -1170,17 +1205,21 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   /// Without this gate, a task could be added to [info.tasks] between
   /// pauseAll's `info.tasks.clear()` and the next iteration, becoming an
   /// orphan tracked by the executor but not by [info.tasks] — un-cancelable.
-  void _submitImageTask(GalleryDownloadInfo gallery, int serialNo, AsyncTask<void> Function() taskBuilder, {bool isImageBytes = false}) {
+  ///
+  /// Returns false when the task was not scheduled. Callers that already
+  /// reserved a scheduler slot must release it on false or the queue starves.
+  bool _submitImageTask(GalleryDownloadInfo gallery, int serialNo, AsyncTask<void> Function() taskBuilder, {bool isImageBytes = false}) {
     final GalleryDownloadInfo? info = _liveInfoOrSkip(gallery.gid, DownloadStatus.downloading);
     if (info == null) {
-      return;
+      return false;
     }
-    return _submitTask(
+    _submitTask(
       gid: gallery.gid,
       priority: _computeImageTaskPriority(gallery, serialNo),
       task: taskBuilder(),
       executor: isImageBytes ? downloadExecutor : parseExecutor,
     );
+    return true;
   }
 
   /// Rules:
@@ -1225,7 +1264,23 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
   /// Pause one gallery or all galleries depending on [pauseAll].
   /// Centralizes the pause/pauseAll branch repeated across parse/download handlers.
-  Future<void> _pauseOnSiteError({required GalleryDownloadInfo gallery, required bool pauseAll, String? message}) {
+  Future<void> _pauseOnSiteError({
+    required GalleryDownloadInfo gallery,
+    required bool pauseAll,
+    String? message,
+    EHSiteExceptionType? siteType,
+    EHImageExceptionType? imageType,
+    bool parseExceedLimit = false,
+  }) {
+    if (GalleryDownloadWatchdog.isQuotaLimitedPause(
+      siteType: siteType,
+      imageType: imageType,
+      parseExceedLimit: parseExceedLimit,
+      message: message,
+    )) {
+      quotaLimited = true;
+      log.download('Quota-limited pause gid=${gallery.gid} pauseAll=$pauseAll type=${siteType ?? imageType}');
+    }
     if (message != null) {
       snack('error'.tr, message, isShort: true);
     }
@@ -1264,6 +1319,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       downloadProgress.curCount++;
       downloadProgress.hasDownloaded[serialNo] = true;
     }
+    info.markProgress();
 
     await info.ensureImagesLoaded();
     final int actualDownloaded = GalleryDownloadCompletion.countDownloadedImages(info.images, info.pageCount);
@@ -1554,18 +1610,25 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   Future<bool> _saveNewImageInfoInDatabase(GalleryImage image, int serialNo, int gid) async {
-    return await GalleryImageDao.insertImage(
-          ImageData(
-            gid: gid,
-            serialNo: serialNo,
-            url: image.url,
-            originalImageUrl: image.originalImageUrl,
-            path: image.path!,
-            imageHash: image.imageHash ?? '',
-            downloadStatusIndex: image.downloadStatus.index,
-          ),
-        ) >
-        0;
+    final ImageData row = ImageData(
+      gid: gid,
+      serialNo: serialNo,
+      url: image.url,
+      originalImageUrl: image.originalImageUrl,
+      path: image.path!,
+      imageHash: image.imageHash ?? '',
+      downloadStatusIndex: image.downloadStatus.index,
+    );
+    try {
+      return await GalleryImageDao.insertImage(row) > 0;
+    } on SqliteException catch (e) {
+      if (!isSqliteUniqueConstraint(e)) {
+        log.download('Save image failed gid=$gid serialNo=$serialNo code=${e.extendedResultCode}');
+        rethrow;
+      }
+      log.download('Duplicate image insert merged gid=$gid serialNo=$serialNo');
+      return await GalleryImageDao.updateImageIfNotDownloaded(row, DownloadStatus.downloaded.index) >= 0;
+    }
   }
 
   Future<bool> _updateGalleryInDatabase(GalleryDownloadedCompanion gallery, {int? fromStatusIndex}) async {
@@ -1648,6 +1711,180 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     } on Exception catch (e) {
       log.error('Delete image in disk error', e);
       log.uploadError(e);
+    }
+  }
+
+  Future<void> _runDownloadWatchdog() async {
+    final DateTime now = DateTime.now();
+    final List<GalleryDownloadInfo> downloading = galleryDownloadInfos.values
+        .where((GalleryDownloadInfo g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading)
+        .toList();
+    if (downloading.isEmpty) {
+      return;
+    }
+
+    for (final GalleryDownloadInfo gallery in downloading) {
+      if (gallery.speedComputer.bytesPerSecond > 0) {
+        gallery.markProgress();
+      }
+      await gallery.ensureImagesLoaded();
+      if (_liveInfoOrSkip(gallery.gid, DownloadStatus.downloading) == null) {
+        continue;
+      }
+
+      int incompleteCount = 0;
+      bool hasZeroByteIncomplete = false;
+      for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
+        final GalleryImage? image = gallery.imageAtSync(serialNo);
+        final int? fileLength = _imageFileLength(gallery, image, serialNo);
+        if (GalleryDownloadWatchdog.needsRedownload(
+          downloaded: image?.downloadStatus == DownloadStatus.downloaded,
+          fileLength: fileLength,
+        )) {
+          incompleteCount++;
+          if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
+            hasZeroByteIncomplete = true;
+          }
+        }
+      }
+
+      final GalleryDownloadWatchdogAction action = GalleryDownloadWatchdog.evaluate(
+        galleryDownloading: true,
+        incompleteCount: incompleteCount,
+        galleryTaskCount: gallery.tasks.length,
+        bytesPerSecond: gallery.speedComputer.bytesPerSecond,
+        hasZeroByteIncomplete: hasZeroByteIncomplete,
+        now: now,
+        lastProgressAt: gallery.lastProgressAt,
+        lastRecoveryAt: _watchdogLastRecoveryAt[gallery.gid],
+        recoveryCount: _watchdogRecoveryCount[gallery.gid] ?? 0,
+      );
+
+      if (action == GalleryDownloadWatchdogAction.none) {
+        continue;
+      }
+      if (action == GalleryDownloadWatchdogAction.giveUp) {
+        log.download(
+          'Watchdog giving up gid=${gallery.gid} incomplete=$incompleteCount recoveries=${_watchdogRecoveryCount[gallery.gid]}',
+        );
+        await pauseDownloadGallery(gallery);
+        continue;
+      }
+
+      await _recoverStalledGallery(gallery, incompleteCount: incompleteCount, hasZeroByteIncomplete: hasZeroByteIncomplete);
+    }
+  }
+
+  Future<void> _recoverStalledGallery(
+    GalleryDownloadInfo gallery, {
+    required int incompleteCount,
+    required bool hasZeroByteIncomplete,
+  }) async {
+    final int attempt = (_watchdogRecoveryCount[gallery.gid] ?? 0) + 1;
+    _watchdogRecoveryCount[gallery.gid] = attempt;
+    _watchdogLastRecoveryAt[gallery.gid] = DateTime.now();
+
+    log.download(
+      'Watchdog recovering stalled gallery gid=${gallery.gid} attempt=$attempt incomplete=$incompleteCount zeroByte=$hasZeroByteIncomplete tasks=${gallery.tasks.length}',
+    );
+
+    _invalidateInFlightPipeline(gallery);
+    gallery.cancelToken.cancel();
+    gallery.cancelToken = CancelToken();
+    gallery.speedComputer.start();
+    gallery.markProgress();
+
+    final bool reparse = GalleryDownloadWatchdog.shouldReparseUrl(
+      zeroByteOrMissing: hasZeroByteIncomplete,
+      recoveryAttempt: attempt,
+    );
+    final _GalleryDownloadTaskRunner runner = _GalleryDownloadTaskRunner(this, gallery);
+
+    for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
+      if (_taskHasBeenPausedOrRemoved(gallery)) {
+        return;
+      }
+      final GalleryImage? image = gallery.imageAtSync(serialNo);
+      final int? fileLength = _imageFileLength(gallery, image, serialNo);
+      if (!GalleryDownloadWatchdog.needsRedownload(
+        downloaded: image?.downloadStatus == DownloadStatus.downloaded,
+        fileLength: fileLength,
+      )) {
+        continue;
+      }
+
+      if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
+        _deleteZeroByteResidue(gallery, image, serialNo);
+        if (image?.downloadStatus == DownloadStatus.downloaded) {
+          await _updateImageStatus(gallery, image!, serialNo, DownloadStatus.downloading);
+          if (gallery.downloadProgress.hasDownloaded[serialNo]) {
+            gallery.downloadProgress.hasDownloaded[serialNo] = false;
+            gallery.downloadProgress.curCount = GalleryDownloadCompletion.countDownloadedImages(gallery.images, gallery.pageCount);
+          }
+        }
+      }
+
+      gallery.scheduler.releaseImageWork(serialNo);
+
+      if (reparse && image != null) {
+        log.download('Watchdog reparse gid=${gallery.gid} serialNo=$serialNo');
+        await runner._reParseImageUrlAndDownload(serialNo);
+      } else {
+        await runner.processImage(serialNo);
+      }
+    }
+
+    update(['$galleryDownloadProgressId::${gallery.gid}']);
+  }
+
+  int? _imageFileLength(GalleryDownloadInfo gallery, GalleryImage? image, int serialNo) {
+    final String? absolutePath = _imageAbsolutePath(gallery, image, serialNo);
+    if (absolutePath == null) {
+      return null;
+    }
+    try {
+      final io.File file = io.File(absolutePath);
+      if (!file.existsSync()) {
+        return null;
+      }
+      return file.lengthSync();
+    } on Exception {
+      return null;
+    }
+  }
+
+  String? _imageAbsolutePath(GalleryDownloadInfo gallery, GalleryImage? image, int serialNo) {
+    if (image == null) {
+      return null;
+    }
+    try {
+      final String? relativePath = image.path;
+      if (relativePath != null) {
+        return DownloadPathResolver.computeImageDownloadAbsolutePathFromRelativePath(relativePath);
+      }
+      return DownloadPathResolver.computeImageDownloadAbsolutePath(
+        gallery.toGalleryDownloadedData(),
+        _downloadUrlFor(gallery.toGalleryDownloadedData(), image),
+        serialNo,
+      );
+    } on Exception {
+      return null;
+    }
+  }
+
+  void _deleteZeroByteResidue(GalleryDownloadInfo gallery, GalleryImage? image, int serialNo) {
+    final String? absolutePath = _imageAbsolutePath(gallery, image, serialNo);
+    if (absolutePath == null) {
+      return;
+    }
+    try {
+      final io.File file = io.File(absolutePath);
+      if (file.existsSync() && file.lengthSync() <= 0) {
+        file.deleteSync();
+        log.download('Watchdog deleted 0-byte file gid=${gallery.gid} serialNo=$serialNo');
+      }
+    } on Exception catch (e) {
+      log.download('Watchdog failed to delete 0-byte file gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
     }
   }
 
@@ -1781,6 +2018,17 @@ class GalleryDownloadInfo implements Comparable<GalleryDownloadInfo> {
   int thumbnailsCountPerPage;
   List<AsyncTask> tasks;
   CancelToken cancelToken;
+
+  /// Bumped when the pipeline is invalidated (pause, restart, watchdog) so
+  /// in-flight tasks do not release scheduler slots belonging to the new run.
+  int pipelineEpoch = 0;
+
+  DateTime lastProgressAt = DateTime.now();
+
+  void markProgress() {
+    lastProgressAt = DateTime.now();
+  }
+
   late final GalleryDownloadScheduler scheduler = GalleryDownloadScheduler(
     pageCount: pageCount,
     thumbnailsCountPerPage: thumbnailsCountPerPage,

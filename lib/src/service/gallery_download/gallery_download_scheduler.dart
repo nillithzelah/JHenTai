@@ -116,9 +116,23 @@ class GalleryDownloadScheduler {
     queuedUrlParses.add(serialNo);
   }
 
+  /// DioException retry of an href page keeps the lock so a leftover
+  /// processImage cannot submit a second fetch of the same thumbnail page.
+  void markHrefPageQueued(int pageIndex) {
+    queuedHrefPages.add(pageIndex);
+  }
+
   /// Direct download submit (URL parse finished, retry) without [nextWork].
   void markDownloadQueued(int serialNo) {
     queuedDownloads.add(serialNo);
+  }
+
+  /// Watchdog / unexpected exception: drop in-flight locks for one image so
+  /// [nextWork] can submit again. Href page locks stay if other serialNos on
+  /// that page still need them.
+  void releaseImageWork(int serialNo) {
+    queuedUrlParses.remove(serialNo);
+    queuedDownloads.remove(serialNo);
   }
 
   /// After a thumbnail page fills, only images that still lack href, URL, and

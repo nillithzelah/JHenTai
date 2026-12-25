@@ -65,8 +65,15 @@ class ArchiveNotificationProgress {
       phase == ArchiveNotificationPhase.unpacking || (totalBytes > 0 && phase == ArchiveNotificationPhase.downloading);
 }
 
+enum DownloadNotificationPhase {
+  downloading,
+  stalled,
+  quotaPaused,
+}
+
 class DownloadNotificationSnapshot {
   static const int progressMax = 1000;
+  static const Duration stallVisibleAfter = Duration(seconds: 20);
 
   const DownloadNotificationSnapshot({
     required this.galleryCount,
@@ -78,6 +85,7 @@ class DownloadNotificationSnapshot {
     required this.bytesPerSecond,
     required this.progress,
     required this.indeterminate,
+    this.phase = DownloadNotificationPhase.downloading,
   });
 
   final int galleryCount;
@@ -89,6 +97,7 @@ class DownloadNotificationSnapshot {
   final int bytesPerSecond;
   final int progress;
   final bool indeterminate;
+  final DownloadNotificationPhase phase;
 
   int get taskCount => galleryCount + archiveCount;
 
@@ -149,10 +158,69 @@ class DownloadNotificationSnapshot {
     );
   }
 
+  DownloadNotificationSnapshot withPhase(DownloadNotificationPhase phase) {
+    return DownloadNotificationSnapshot(
+      galleryCount: galleryCount,
+      archiveCount: archiveCount,
+      galleryCurCount: galleryCurCount,
+      galleryTotalCount: galleryTotalCount,
+      archiveDownloadedBytes: archiveDownloadedBytes,
+      archiveTotalBytes: archiveTotalBytes,
+      bytesPerSecond: bytesPerSecond,
+      progress: progress,
+      indeterminate: indeterminate,
+      phase: phase,
+    );
+  }
+
+  /// [parseBusy]: EH page/url parse tasks in the executor (running or waiting).
+  /// URL-only phases have 0 B/s but are not stalled. Hung byte downloads still
+  /// occupy [downloadBusy] and should surface as stalled after [stallAfter].
+  static DownloadNotificationPhase resolvePhase({
+    required bool quotaPaused,
+    required int taskCount,
+    required int bytesPerSecond,
+    required int parseBusy,
+    required int downloadBusy,
+    required DateTime now,
+    required DateTime? lastByteAt,
+    Duration stallAfter = stallVisibleAfter,
+  }) {
+    if (quotaPaused) {
+      return DownloadNotificationPhase.quotaPaused;
+    }
+    if (taskCount <= 0) {
+      return DownloadNotificationPhase.downloading;
+    }
+    if (bytesPerSecond > 0) {
+      return DownloadNotificationPhase.downloading;
+    }
+    if (parseBusy > 0 && downloadBusy <= 0) {
+      return DownloadNotificationPhase.downloading;
+    }
+    if (lastByteAt != null && now.difference(lastByteAt) >= stallAfter) {
+      return DownloadNotificationPhase.stalled;
+    }
+    return DownloadNotificationPhase.downloading;
+  }
+
   /// Title shown in the collapsed status-bar / shade row. Speed lives here so
   /// OEM "ongoing download" banners that only show the title still expose it.
-  String buildTitle({required String downloadingLabel}) {
-    return '$downloadingLabel · $formattedSpeed';
+  /// Quota pause omits the fake "0 B/s" so the row is not mistaken for an
+  /// active download.
+  String buildTitle({
+    required String downloadingLabel,
+    String? stalledLabel,
+    String? quotaPausedLabel,
+  }) {
+    switch (phase) {
+      case DownloadNotificationPhase.quotaPaused:
+        return quotaPausedLabel ?? downloadingLabel;
+      case DownloadNotificationPhase.stalled:
+        return '${stalledLabel ?? downloadingLabel} · $formattedSpeed';
+      case DownloadNotificationPhase.downloading:
+        return '$downloadingLabel · $formattedSpeed';
+    }
   }
 
   /// Body: task count plus page and/or byte totals when they exist.
@@ -179,6 +247,7 @@ class DownloadNotificationSnapshot {
         archiveTotalBytes == other.archiveTotalBytes &&
         bytesPerSecond == other.bytesPerSecond &&
         progress == other.progress &&
-        indeterminate == other.indeterminate;
+        indeterminate == other.indeterminate &&
+        phase == other.phase;
   }
 }

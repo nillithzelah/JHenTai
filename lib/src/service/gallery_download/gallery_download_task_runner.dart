@@ -17,8 +17,9 @@ class _GalleryDownloadTaskRunner {
   _GalleryDownloadTaskRunner(this._service, this.gallery);
 
   AsyncTask<void> downloadGalleryTask() {
+    final int epoch = gallery.pipelineEpoch;
     return () async {
-      if (_service._taskHasBeenPausedOrRemoved(gallery)) {
+      if (gallery.pipelineEpoch != epoch || _service._taskHasBeenPausedOrRemoved(gallery)) {
         return;
       }
 
@@ -101,9 +102,16 @@ class _GalleryDownloadTaskRunner {
       case GalleryImageWork.downloadBytes:
         return _submitDownloadTask(serialNo);
       case GalleryImageWork.parseImageUrl:
-        return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+        if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo))) {
+          galleryDownloadInfo.scheduler.urlParseFinished(serialNo);
+        }
+        return;
       case GalleryImageWork.parseImageHref:
-        _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
+        if (!_service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo))) {
+          galleryDownloadInfo.scheduler.hrefTaskFinished(
+            galleryDownloadInfo.scheduler.hrefPageIndex(serialNo, galleryDownloadInfo.thumbnailsCountPerPage),
+          );
+        }
     }
   }
 
@@ -137,17 +145,34 @@ class _GalleryDownloadTaskRunner {
             parser: EHSpiderParser.detailPage2RangeAndThumbnails,
           ),
           retryIf: (e) => e is DioException && e.type != DioExceptionType.cancel,
-          onRetry: (e) => log.download('Parse image hrefs failed, retry. Reason: ${(e as DioException).toString()}'),
+          onRetry: (e) => log.download('Parse image hrefs failed, retry. gid=${gallery.gid} page=$requestPageIndex type=${e.runtimeType}'),
           maxAttempts: _maxRetryTimes,
         );
       } on DioException catch (e) {
         if (e.type == DioExceptionType.cancel) {
+          scheduler.hrefTaskFinished(requestPageIndex);
           return;
         }
-        return _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
+        log.download('Parse image href failed, resubmit. gid=${gallery.gid} serialNo=$serialNo type=${e.type}');
+        scheduler.markHrefPageQueued(requestPageIndex);
+        if (!_service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo))) {
+          scheduler.hrefTaskFinished(requestPageIndex);
+        }
+        return;
       } on EHSiteException catch (e) {
-        log.download('Parse image href error, reason: ${e.message}, gallery url: ${gallery.galleryUrl}');
-        await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message);
+        log.download('Parse image href error, gid=${gallery.gid} type=${e.type} pauseAll=${e.shouldPauseAllDownloadTasks}');
+        scheduler.hrefTaskFinished(requestPageIndex);
+        await _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll: e.shouldPauseAllDownloadTasks,
+          message: e.message,
+          siteType: e.type,
+        );
+        return;
+      } catch (e, stackTrace) {
+        log.download('Parse image href crashed, gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
+        log.error('Parse image href crashed', e, stackTrace);
+        scheduler.hrefTaskFinished(requestPageIndex);
         return;
       }
 
@@ -192,7 +217,9 @@ class _GalleryDownloadTaskRunner {
       hasHref: (int serialNo) => info.imageHrefs[serialNo] != null,
     );
     for (final int serialNo in serialNos) {
-      _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+      if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo))) {
+        info.scheduler.urlParseFinished(serialNo);
+      }
     }
   }
 
@@ -210,14 +237,14 @@ class _GalleryDownloadTaskRunner {
 
   void _submitDownloadTask(int serialNo) {
     gallery.scheduler.markDownloadQueued(serialNo);
-    _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
-    if (_service._liveInfoOrSkip(gallery.gid, DownloadStatus.downloading) == null) {
+    if (!_service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true)) {
       gallery.scheduler.downloadTaskFinished(serialNo);
     }
   }
 
   AsyncTask<void> parseImageUrlTask(int serialNo, {bool reParse = false, String? reloadKey}) {
     return () async {
+      final int epoch = gallery.pipelineEpoch;
       if (_service._taskHasBeenPausedOrRemoved(gallery)) {
         return;
       }
@@ -254,27 +281,57 @@ class _GalleryDownloadTaskRunner {
             parser: EHSpiderParser.imagePage2GalleryImage,
           ),
           retryIf: (e) => e is DioException && e.type != DioExceptionType.cancel,
-          onRetry: (e) => log.download('Parse image url failed, retry. Reason: ${(e as DioException).errorMsg}'),
+          onRetry: (e) => log.download('Parse image url failed, retry. gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}'),
           maxAttempts: _maxRetryTimes,
         );
       } on DioException catch (e) {
         if (e.type == DioExceptionType.cancel) {
+          if (gallery.pipelineEpoch == epoch) {
+            scheduler.urlParseFinished(serialNo);
+          }
           return;
         }
-        return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true));
+        log.download('Parse image url failed, resubmit. gid=${gallery.gid} serialNo=$serialNo type=${e.type}');
+        scheduler.markUrlParseQueued(serialNo);
+        if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true))) {
+          scheduler.urlParseFinished(serialNo);
+        }
+        return;
       } on EHParseException catch (e) {
-        log.download('Parse image url error, reason: ${e.message.tr}');
+        log.download('Parse image url error, gid=${gallery.gid} serialNo=$serialNo pauseAll=${e.shouldPauseAllDownloadTasks}');
         scheduler.urlParseFinished(serialNo);
-        await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message.tr);
+        await _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll: e.shouldPauseAllDownloadTasks,
+          message: e.message.tr,
+          parseExceedLimit: e.type == EHParseExceptionType.exceedLimit,
+        );
 
         ehRequest.removeCacheByUrl(galleryDownloadInfo.imageHrefs[serialNo]!.replacedMPVHref(serialNo + 1));
 
         return;
       } on EHSiteException catch (e) {
-        log.download('Parse image url error, reason: ${e.message.tr}');
+        log.download('Parse image url error, gid=${gallery.gid} serialNo=$serialNo type=${e.type} pauseAll=${e.shouldPauseAllDownloadTasks}');
         scheduler.urlParseFinished(serialNo);
-        await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message.tr);
+        await _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll: e.shouldPauseAllDownloadTasks,
+          message: e.message.tr,
+          siteType: e.type,
+        );
 
+        return;
+      } catch (e, stackTrace) {
+        log.download('Parse image url crashed, gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
+        log.error('Parse image url crashed', e, stackTrace);
+        if (gallery.pipelineEpoch == epoch) {
+          scheduler.urlParseFinished(serialNo);
+        }
+        return;
+      }
+
+      if (galleryDownloadInfo.imageAtSync(serialNo)?.downloadStatus == DownloadStatus.downloaded) {
+        scheduler.urlParseFinished(serialNo);
         return;
       }
 
@@ -296,7 +353,7 @@ class _GalleryDownloadTaskRunner {
       /// "parsing url" placeholder even after the image is available.
       _service.update(['${_service.downloadImageId}::${gallery.gid}::$serialNo', '${_service.downloadImageUrlId}::${gallery.gid}::$serialNo']);
 
-      log.download('Parse image url success, index: $serialNo, url: $downloadUrl');
+      log.download('Parse image url success, gid=${gallery.gid} serialNo=$serialNo');
 
       scheduler.urlParseFinished(serialNo);
 
@@ -308,10 +365,16 @@ class _GalleryDownloadTaskRunner {
 
   AsyncTask<void> downloadImageTask(int serialNo) {
     return () async {
+      final int epoch = gallery.pipelineEpoch;
       try {
         await _downloadImageTaskBody(serialNo);
+      } catch (e, stackTrace) {
+        log.download('Download image crashed, gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
+        log.error('Download image crashed', e, stackTrace);
       } finally {
-        gallery.scheduler.downloadTaskFinished(serialNo);
+        if (gallery.pipelineEpoch == epoch) {
+          gallery.scheduler.downloadTaskFinished(serialNo);
+        }
       }
     };
   }
@@ -383,7 +446,7 @@ class _GalleryDownloadTaskRunner {
               (e.response == null || e.response!.statusCode != 403) &&
               galleryDownloadInfo.speedComputer.getImageDownloadedBytes(serialNo) > 0,
           onRetry: (e) {
-            log.download('Download ${gallery.title} image: $serialNo failed, retry. Reason: ${(e as DioException).errorMsg}. Url:$downloadUrl');
+            log.download('Download image failed, retry. gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
             galleryDownloadInfo.speedComputer.resetProgress(serialNo);
             stallTimer?.cancel();
             stallTimer = armHathStallTimer(imageCancelToken);
@@ -393,11 +456,18 @@ class _GalleryDownloadTaskRunner {
         if (!shouldReparseImageDownload(galleryCancelled: galleryDownloadInfo.cancelToken.isCancelled, exception: e)) {
           return;
         }
-        log.download('Download ${gallery.title} image: $serialNo failed, try re-parse. Reason: ${e.errorMsg}. Url:$downloadUrl');
+        log.download(
+          'Download image failed, reparse. gid=${gallery.gid} serialNo=$serialNo type=${e.type} stall=${isHathStallCancel(e)} timeout=${e.type == DioExceptionType.receiveTimeout || e.type == DioExceptionType.connectionTimeout}',
+        );
         return _reParseImageUrlAndDownload(serialNo);
       } on EHSiteException catch (e) {
-        log.download('Download Error, reason: ${e.message}');
-        await _service._pauseOnSiteError(gallery: gallery, pauseAll: e.shouldPauseAllDownloadTasks, message: e.message);
+        log.download('Download image site error, gid=${gallery.gid} serialNo=$serialNo type=${e.type} pauseAll=${e.shouldPauseAllDownloadTasks}');
+        await _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll: e.shouldPauseAllDownloadTasks,
+          message: e.message,
+          siteType: e.type,
+        );
         return;
       } finally {
         stallTimer?.cancel();
@@ -408,6 +478,7 @@ class _GalleryDownloadTaskRunner {
         String data = io.File(path).readAsStringSync();
 
         EHImageException? exception = EHImageExceptionMatcher.match(data);
+        log.download('Download image is an error page, gid=${gallery.gid} serialNo=$serialNo type=${exception?.type} op=${exception?.operation}');
         log.error('Download ${gallery.title} image: $serialNo failed: $exception');
 
         if (exception != null) {
@@ -418,12 +489,21 @@ class _GalleryDownloadTaskRunner {
             gallery: gallery,
             pauseAll: exception.operation == EHImageExceptionAfterOperation.pauseAll,
             message: exception.message,
+            imageType: exception.type,
           );
         }
         return _service._pauseOnSiteError(gallery: gallery, pauseAll: false, message: 'downloadFailed'.tr);
       }
 
-      log.download('Download ${gallery.title} image: $serialNo success');
+      final io.File downloadedFile = io.File(path);
+      final int downloadedBytes = downloadedFile.existsSync() ? downloadedFile.lengthSync() : 0;
+      if (downloadedBytes <= 0) {
+        log.download('Download produced 0-byte file, reparse. gid=${gallery.gid} serialNo=$serialNo');
+        _deleteZeroByteFile(path);
+        return _reParseImageUrlAndDownload(serialNo);
+      }
+
+      log.download('Download image success, gid=${gallery.gid} serialNo=$serialNo bytes=$downloadedBytes');
 
       await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloaded);
 
@@ -438,6 +518,7 @@ class _GalleryDownloadTaskRunner {
 
     GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
 
+    log.download('Reparse image url, gid=${gallery.gid} serialNo=$serialNo');
     String? reloadKey = galleryDownloadInfo.imageAtSync(serialNo)?.reloadKey;
     galleryDownloadInfo.clearImage(serialNo);
     await GalleryImageDao.deleteImage(gallery.gid, serialNo);
@@ -445,7 +526,10 @@ class _GalleryDownloadTaskRunner {
     /// has parsed href => parse url
     if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
       galleryDownloadInfo.scheduler.markUrlParseQueued(serialNo);
-      return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true, reloadKey: reloadKey));
+      if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true, reloadKey: reloadKey))) {
+        galleryDownloadInfo.scheduler.urlParseFinished(serialNo);
+      }
+      return;
     }
 
     /// has not parsed href => parse href
@@ -460,6 +544,17 @@ class _GalleryDownloadTaskRunner {
       await cachedImageFile.copy(path);
       await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloaded);
       await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
+    }
+  }
+
+  void _deleteZeroByteFile(String absolutePath) {
+    try {
+      final io.File file = io.File(absolutePath);
+      if (file.existsSync() && file.lengthSync() <= 0) {
+        file.deleteSync();
+      }
+    } on Exception catch (e) {
+      log.download('Delete 0-byte file failed, gid=${gallery.gid} type=${e.runtimeType}');
     }
   }
 }

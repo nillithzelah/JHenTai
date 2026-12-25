@@ -26,6 +26,17 @@ void main() {
     );
   });
 
+  test('keep-alive stays up after a quota pause so the notification can say so', () {
+    expect(
+      DownloadKeepAlivePolicy.shouldKeepAlive(
+        galleryDownloadingCount: 0,
+        archiveInProgressCount: 0,
+        quotaPaused: true,
+      ),
+      isTrue,
+    );
+  });
+
   test('gallery downloading is in progress; paused and completed are not', () {
     expect(DownloadKeepAlivePolicy.isGalleryStatusInProgress(DownloadStatus.downloading), isTrue);
     expect(DownloadKeepAlivePolicy.isGalleryStatusInProgress(DownloadStatus.paused), isFalse);

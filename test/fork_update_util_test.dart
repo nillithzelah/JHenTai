@@ -102,7 +102,7 @@ void main() {
       expect(ForkUpdateConsts.releasesPageUrl.contains('jiangtian616'), isFalse);
       expect(isForkReleasesApiUrl(ForkUpdateConsts.releasesApiUrl), isTrue);
       expect(isForkReleasesApiUrl('https://api.github.com/repos/jiangtian616/JHenTai/releases'), isFalse);
-      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.25-2026-12-25');
+      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.26-2026-12-25');
       expect(ForkUpdateConsts.domesticCdnHost, 'www.wubug.cc');
       expect(ForkUpdateConsts.domesticCdnBaseUrl, 'https://www.wubug.cc/dl');
       expect(ForkUpdateConsts.domesticCdnBaseUrl.contains('://wubug.cc'), isFalse);
@@ -115,15 +115,15 @@ void main() {
           tag: ForkUpdateConsts.sourceReleaseTag,
           publishedAt: '2026-12-25T07:00:00Z',
           assets: [
-            asset(name: 'JHenTai-8.0.25.352-arm64-v8a-quotaui.apk'),
+            asset(name: 'JHenTai-8.0.26.353-arm64-v8a-quotaui.apk'),
           ],
         ),
       );
       expect(
         isRemoteNewer(
           current: ForkAppIdentity(
-            versionName: '8.0.25',
-            versionCode: 2352,
+            versionName: '8.0.26',
+            versionCode: 2353,
             sourceReleaseTag: ForkUpdateConsts.sourceReleaseTag,
           ),
           latest: self,

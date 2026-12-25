@@ -130,6 +130,8 @@ class en_US {
       'statistic': 'Statistic',
       'similar': 'Similar',
       'downloading': "Downloading",
+      'downloadNotificationStalled': 'Stalled / retrying',
+      'downloadNotificationQuotaPaused': 'Quota limited, paused',
       'backgroundDownloadNotification': 'Downloading %s task(s)',
       'resume': "Resume",
       'pause': 'Pause',

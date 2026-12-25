@@ -42,6 +42,28 @@ class GalleryImageDao {
     return appDb.into(appDb.image).insert(image);
   }
 
+  /// Duplicate parse tasks hit `UNIQUE(gid, serialNo)`. Update the existing
+  /// row unless it is already downloaded so a completed page cannot be
+  /// demoted back to `downloading`.
+  static Future<int> updateImageIfNotDownloaded(ImageData image, int downloadedStatusIndex) {
+    return (appDb.update(appDb.image)
+          ..where(
+            (tbl) =>
+                tbl.gid.equals(image.gid) &
+                tbl.serialNo.equals(image.serialNo) &
+                tbl.downloadStatusIndex.isNotValue(downloadedStatusIndex),
+          ))
+        .write(
+      ImageCompanion(
+        url: Value(image.url),
+        originalImageUrl: Value(image.originalImageUrl),
+        path: Value(image.path),
+        imageHash: Value(image.imageHash),
+        downloadStatusIndex: Value(image.downloadStatusIndex),
+      ),
+    );
+  }
+
   /// Batch-insert all images for a gallery in a single transaction. Used by
   /// `restoreTasks` to persist hundreds of image rows without N round-trips.
   static Future<void> batchInsertImages(List<ImageData> images) async {
