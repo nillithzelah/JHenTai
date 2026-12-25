@@ -325,7 +325,7 @@ class DownloadSearchPage extends StatelessWidget {
   }
 
   Widget _buildGalleryDownloadProgressIndicator(GalleryDownloadProgress? downloadProgress, BuildContext context) {
-    if (downloadProgress == null || downloadProgress.downloadStatus == DownloadStatus.downloaded) {
+    if (downloadProgress == null || downloadProgress.isFullyCompleted) {
       return const SizedBox();
     }
 

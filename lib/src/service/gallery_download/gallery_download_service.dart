@@ -60,6 +60,7 @@ import '../jh_service.dart';
 import '../path_service.dart';
 import 'download_path_resolver.dart';
 import 'eh_image_exception_matcher.dart';
+import 'gallery_download_completion.dart';
 import 'gallery_download_scheduler.dart';
 
 part 'gallery_download_task_runner.dart';
@@ -209,6 +210,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
   Future<void> _startDownloadTask(GalleryDownloadInfo info) async {
     info.speedComputer.start();
+    info.scheduler.resetQueues();
 
     /// Pre-load full images so synchronous reads during download (e.g.
     /// `_downloadImageTask` reading `image.url`) work without per-call awaits.
@@ -392,56 +394,18 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   Future<void> resumeAllDownloadGallery() async {
-    final List<GalleryDownloadInfo> paused = galleryDownloadInfos.values.where((g) => g.downloadProgress.downloadStatus == DownloadStatus.paused).toList();
-    if (paused.isEmpty) return;
+    final List<GalleryDownloadInfo> resumable = galleryDownloadInfos.values.where((g) {
+      final DownloadStatus status = g.downloadProgress.downloadStatus;
+      return status == DownloadStatus.paused ||
+          status == DownloadStatus.downloadFailed ||
+          (status == DownloadStatus.downloaded && g.downloadProgress.curCount < g.downloadProgress.totalCount);
+    }).toList();
+    if (resumable.isEmpty) {
+      return;
+    }
 
-    /// Single transaction: bulk gallery status + bulk image status.
-    /// CAS guard: pass `fromStatusIndex: paused` so a gallery flipped away
-    /// from `paused` by a concurrent path (e.g. deleteGallery) is skipped.
-    await appDb.transaction(() async {
-      await GalleryDao.batchUpdateGallery(
-        paused
-            .map((g) => GalleryDownloadedCompanion(
-                  gid: Value(g.gid),
-                  downloadStatusIndex: Value(DownloadStatus.downloading.index),
-                ))
-            .toList(),
-        fromStatusIndex: DownloadStatus.paused.index,
-      );
-      await GalleryImageDao.updateImageStatusByGids(
-        paused.map((g) => g.gid),
-        DownloadStatus.paused.index,
-        DownloadStatus.downloading.index,
-      );
-    });
-
-    for (final gallery in paused) {
-      final GalleryDownloadInfo? info = _liveInfoOrSkip(gallery.gid, DownloadStatus.paused);
-      if (info == null) {
-        continue;
-      }
-      info.downloadProgress.downloadStatus = DownloadStatus.downloading;
-
-      /// can't reuse cancelToken across pause/resume
-      info.cancelToken = CancelToken();
-      info.speedComputer.start();
-
-      for (GalleryImage? img in info.images ?? <GalleryImage?>[]) {
-        if (img?.downloadStatus == DownloadStatus.paused) {
-          img?.downloadStatus = DownloadStatus.downloading;
-          update(['$downloadImageId::${gallery.gid}']);
-        }
-      }
-
-      _saveGalleryMetadataInDisk(gallery);
-      update(['$galleryDownloadProgressId::${gallery.gid}']);
-
-      /// Re-submit the gallery task — single-launch, no per-image await needed.
-      _submitTask(
-        gid: info.gid,
-        priority: _computeGalleryTaskPriority(info),
-        task: _GalleryDownloadTaskRunner(this, info).downloadGalleryTask(),
-      );
+    for (final GalleryDownloadInfo gallery in resumable) {
+      await resumeDownloadGallery(gallery);
     }
   }
 
@@ -456,33 +420,54 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     GalleryDownloadInfo galleryDownloadInfo = galleryDownloadInfos[gallery.gid]!;
     GalleryDownloadProgress downloadProgress = galleryDownloadInfo.downloadProgress;
 
-    if (downloadProgress.downloadStatus != DownloadStatus.paused) {
-      return;
-    }
+    await galleryDownloadInfo.ensureImagesLoaded();
+    final int downloadedImageCount = GalleryDownloadCompletion.countDownloadedImages(
+      galleryDownloadInfo.images,
+      galleryDownloadInfo.pageCount,
+    );
+    downloadProgress.curCount = downloadedImageCount;
 
-    if (!await _updateGalleryInDatabase(
-      GalleryDownloadedCompanion(gid: Value(gallery.gid), downloadStatusIndex: Value(DownloadStatus.downloading.index)),
+    if (!GalleryDownloadCompletion.canResumeGallery(
+      status: downloadProgress.downloadStatus,
+      pageCount: galleryDownloadInfo.pageCount,
+      downloadedImageCount: downloadedImageCount,
     )) {
       return;
     }
 
-    downloadProgress.downloadStatus = DownloadStatus.downloading;
+    if (downloadProgress.downloadStatus != DownloadStatus.downloading) {
+      if (!await _updateGalleryDownloadStatus(
+        galleryDownloadInfo,
+        DownloadStatus.downloading,
+        fromStatus: downloadProgress.downloadStatus,
+      )) {
+        return;
+      }
+    }
+
     update(['$galleryDownloadProgressId::${gallery.gid}']);
 
     /// can't reuse
     galleryDownloadInfo.cancelToken = CancelToken();
     galleryDownloadInfo.speedComputer.start();
+    galleryDownloadInfo.scheduler.resetQueues();
 
     /// Mirror the pause-time batch write: flip persisted `paused` rows back to
-    /// `downloading` so the DB matches in-memory state.
+    /// `downloading` so the DB matches in-memory state. Failed / downloading
+    /// leftovers are also re-queued by [_resumeDownloadGallery].
     await GalleryImageDao.updateImageStatusByGallery(
       gallery.gid,
       DownloadStatus.paused.index,
       DownloadStatus.downloading.index,
     );
+    await GalleryImageDao.updateImageStatusByGallery(
+      gallery.gid,
+      DownloadStatus.downloadFailed.index,
+      DownloadStatus.downloading.index,
+    );
 
     for (GalleryImage? img in galleryDownloadInfo.images ?? <GalleryImage?>[]) {
-      if (img?.downloadStatus == DownloadStatus.paused) {
+      if (img?.downloadStatus == DownloadStatus.paused || img?.downloadStatus == DownloadStatus.downloadFailed) {
         img?.downloadStatus = DownloadStatus.downloading;
         update(['$downloadImageId::${gallery.gid}']);
       }
@@ -586,12 +571,29 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
 
     await gallery.ensureImagesLoaded();
-    final GalleryImage? image = gallery.imageAtSync(serialNo);
-    if (image == null) {
-      return;
-    }
+    GalleryImage? image = gallery.imageAtSync(serialNo);
+    final DownloadStatus originalGalleryStatus = gallery.downloadProgress.downloadStatus;
 
     log.info('Re-download image, gid: $gid, index: $serialNo');
+
+    /// Missing slots (never parsed) and incomplete galleries that were
+    /// mis-marked completed still need a retry path. Re-open the gallery
+    /// pipeline so href/url/bytes work can be submitted again.
+    if (image == null || GalleryDownloadCompletion.canRetryImage(image.downloadStatus)) {
+      final bool ready = await _ensureGalleryDownloadingForRetry(gallery);
+      if (!ready) {
+        return;
+      }
+      image = gallery.imageAtSync(serialNo);
+      if (image == null) {
+        gallery.scheduler.resetQueues();
+        await _GalleryDownloadTaskRunner(this, gallery).processImage(serialNo);
+        if (originalGalleryStatus != DownloadStatus.downloading) {
+          await _startDownloadTask(gallery);
+        }
+        return;
+      }
+    }
 
     /// Snapshot the per-image downloaded flag and materialize the list BEFORE
     /// the status flip below. [GalleryDownloadProgress.hasDownloaded]
@@ -627,6 +629,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
         log.download('reDownloadImage: CAS failed (gid=$gid, expected=$currentStatus→downloading); concurrent path won, bailing.');
         return;
       }
+      gallery.cancelToken = CancelToken();
     }
 
     await _updateImageStatus(gallery, image, serialNo, DownloadStatus.downloading);
@@ -642,7 +645,37 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
     update(['$galleryDownloadSuccessId::${gallery.gid}', '$galleryDownloadProgressId::${gallery.gid}']);
 
+    gallery.scheduler.downloadTaskFinished(serialNo);
+    gallery.scheduler.urlParseFinished(serialNo);
     _GalleryDownloadTaskRunner(this, gallery)._reParseImageUrlAndDownload(serialNo);
+
+    /// If the gallery had been paused / falsely completed, restart the rest of
+    /// the pipeline so other failed or paused images are not left behind.
+    if (originalGalleryStatus != DownloadStatus.downloading) {
+      await _startDownloadTask(gallery);
+    }
+  }
+
+  /// Flip a paused / failed / falsely-completed gallery back to downloading so
+  /// retry can submit tasks. Returns false if a concurrent path won the CAS.
+  Future<bool> _ensureGalleryDownloadingForRetry(GalleryDownloadInfo gallery) async {
+    final DownloadStatus currentStatus = gallery.downloadProgress.downloadStatus;
+    if (currentStatus == DownloadStatus.downloading) {
+      return true;
+    }
+    final bool flipped = await _updateGalleryDownloadStatus(
+      gallery,
+      DownloadStatus.downloading,
+      fromStatus: currentStatus,
+    );
+    if (!flipped) {
+      log.download('ensureGalleryDownloadingForRetry: CAS failed (gid=${gallery.gid}, expected=$currentStatus→downloading).');
+      return false;
+    }
+    gallery.cancelToken = CancelToken();
+    gallery.speedComputer.start();
+    gallery.scheduler.resetQueues();
+    return true;
   }
 
   Future<void> assignPriority(GalleryDownloadInfo gallery, int priority) async {
@@ -841,6 +874,19 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       /// downloads that may have half-written image files.
       if (gallery.downloadStatusIndex == DownloadStatus.downloading.index) {
         gallery = gallery.copyWith(downloadStatusIndex: DownloadStatus.paused.index);
+      }
+
+      final int restoredDownloadedCount = images.fold<int>(
+        0,
+        (int total, GalleryImage? image) => total + (image?.downloadStatus == DownloadStatus.downloaded ? 1 : 0),
+      );
+      final DownloadStatus recoveredStatus = GalleryDownloadCompletion.recoverGalleryStatus(
+        persistedStatus: DownloadStatus.values[gallery.downloadStatusIndex],
+        pageCount: gallery.pageCount,
+        downloadedImageCount: restoredDownloadedCount,
+      );
+      if (recoveredStatus.index != gallery.downloadStatusIndex) {
+        gallery = gallery.copyWith(downloadStatusIndex: recoveredStatus.index);
       }
 
       /// Existing tasks are normally skipped. Versions affected by #823 may
@@ -1187,7 +1233,12 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   bool _taskHasBeenPausedOrRemoved(GalleryDownloadInfo gallery) {
-    return galleryDownloadInfos[gallery.gid] == null || galleryDownloadInfos[gallery.gid]!.downloadProgress.downloadStatus == DownloadStatus.paused;
+    final GalleryDownloadInfo? info = galleryDownloadInfos[gallery.gid];
+    if (info == null) {
+      return true;
+    }
+    final DownloadStatus status = info.downloadProgress.downloadStatus;
+    return status == DownloadStatus.paused || status == DownloadStatus.downloaded;
   }
 
   bool _taskHasBeenRemoved(GalleryDownloadInfo gallery) {
@@ -1209,10 +1260,20 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
 
     GalleryDownloadProgress downloadProgress = info.downloadProgress;
-    downloadProgress.curCount++;
-    downloadProgress.hasDownloaded[serialNo] = true;
+    if (!downloadProgress.hasDownloaded[serialNo]) {
+      downloadProgress.curCount++;
+      downloadProgress.hasDownloaded[serialNo] = true;
+    }
 
-    if (downloadProgress.curCount == downloadProgress.totalCount) {
+    await info.ensureImagesLoaded();
+    final int actualDownloaded = GalleryDownloadCompletion.countDownloadedImages(info.images, info.pageCount);
+    downloadProgress.curCount = actualDownloaded;
+
+    if (GalleryDownloadCompletion.canMarkGalleryCompleted(
+      pageCount: downloadProgress.totalCount,
+      downloadedImageCount: actualDownloaded,
+      imageStatuses: info.images?.map((GalleryImage? img) => img?.downloadStatus),
+    )) {
       /// Don't pre-flip memory status before the await — the CAS may fail if
       /// a concurrent pauseAll beat us to it, in which case DB stays `paused`
       /// and we must NOT set memory to `downloaded` (would diverge). The
@@ -1268,6 +1329,8 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     Map<int, GalleryImage> covers = results[2] as Map<int, GalleryImage>;
     Map<int, int> downloadedCounts = results[3] as Map<int, int>;
 
+    final List<GalleryDownloadedCompanion> recoveredRows = <GalleryDownloadedCompanion>[];
+
     for (GalleryDownloadedData gallery in dbGalleries) {
       _initGalleryInfoInMemory(gallery);
 
@@ -1276,16 +1339,37 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       /// Populate cover image (slot 0) if a DB row exists.
       info.coverImage = covers[gallery.gid];
 
-      /// Populate curCount: for fully-downloaded galleries, it equals pageCount;
-      /// otherwise use the precise count from DB. hasDownloaded defers to the
-      /// getter for completed galleries and syncs from [images] on first
-      /// load for incomplete ones.
-      int downloadedCount = downloadedCounts[gallery.gid] ?? 0;
-      if (info.downloadProgress.downloadStatus == DownloadStatus.downloaded) {
-        info.downloadProgress.curCount = gallery.pageCount;
-      } else {
-        info.downloadProgress.curCount = downloadedCount;
+      /// Always trust the actual downloaded-image count. A gallery persisted
+      /// as `downloaded` with missing / failed / paused pages is demoted so
+      /// the UI does not show 已完成 and resume/retry can run.
+      final int downloadedCount = downloadedCounts[gallery.gid] ?? 0;
+      info.downloadProgress.curCount = downloadedCount;
+      final DownloadStatus recoveredStatus = GalleryDownloadCompletion.recoverGalleryStatus(
+        persistedStatus: info.downloadProgress.downloadStatus,
+        pageCount: gallery.pageCount,
+        downloadedImageCount: downloadedCount,
+      );
+      if (recoveredStatus != info.downloadProgress.downloadStatus) {
+        log.info(
+          'Recover gallery download status, gid: ${gallery.gid}, '
+          '${info.downloadProgress.downloadStatus} → $recoveredStatus, '
+          'downloaded: $downloadedCount/${gallery.pageCount}',
+        );
+        info.downloadProgress.downloadStatus = recoveredStatus;
+        recoveredRows.add(
+          GalleryDownloadedCompanion(
+            gid: Value(gallery.gid),
+            downloadStatusIndex: Value(recoveredStatus.index),
+          ),
+        );
       }
+      if (recoveredStatus == DownloadStatus.downloaded) {
+        info.downloadProgress.curCount = gallery.pageCount;
+      }
+    }
+
+    if (recoveredRows.isNotEmpty) {
+      await GalleryDao.batchUpdateGallery(recoveredRows);
     }
   }
 
@@ -1790,12 +1874,13 @@ class GalleryDownloadInfo implements Comparable<GalleryDownloadInfo> {
 
     /// Sync [GalleryDownloadProgress.hasDownloaded] for incomplete galleries.
     /// Completed galleries derive hasDownloaded on demand (see getter).
-    if (downloadProgress.downloadStatus != DownloadStatus.downloaded) {
+    if (!downloadProgress.isFullyCompleted) {
       downloadProgress._hasDownloaded ??= List.filled(pageCount, false);
       final List<bool> has = downloadProgress._hasDownloaded!;
       for (int i = 0; i < pageCount; i++) {
         has[i] = loaded[i]?.downloadStatus == DownloadStatus.downloaded;
       }
+      downloadProgress.curCount = has.where((bool downloaded) => downloaded).length;
     }
   }
 
@@ -2011,8 +2096,15 @@ class GalleryDownloadProgress {
     List<bool>? hasDownloaded,
   }) : _hasDownloaded = hasDownloaded;
 
+  bool get isFullyCompleted => downloadStatus == DownloadStatus.downloaded && curCount >= totalCount;
+
+  bool get canResume =>
+      downloadStatus == DownloadStatus.paused ||
+      downloadStatus == DownloadStatus.downloadFailed ||
+      (downloadStatus == DownloadStatus.downloaded && curCount < totalCount);
+
   List<bool> get hasDownloaded {
-    if (downloadStatus == DownloadStatus.downloaded) {
+    if (downloadStatus == DownloadStatus.downloaded && curCount >= totalCount) {
       return List.filled(totalCount, true);
     }
     return _hasDownloaded ??= List.filled(totalCount, false);

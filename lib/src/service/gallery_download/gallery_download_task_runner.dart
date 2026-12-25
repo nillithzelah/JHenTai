@@ -99,7 +99,7 @@ class _GalleryDownloadTaskRunner {
       case GalleryImageWork.none:
         return;
       case GalleryImageWork.downloadBytes:
-        return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+        return _submitDownloadTask(serialNo);
       case GalleryImageWork.parseImageUrl:
         return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
       case GalleryImageWork.parseImageHref:
@@ -198,9 +198,21 @@ class _GalleryDownloadTaskRunner {
 
   void _reconsiderMissingHrefs(GalleryDownloadInfo info) {
     for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
-      if (info.imageHrefs[serialNo] == null) {
+      if (info.scheduler.needsHrefReconsider(
+        downloaded: info.imageAtSync(serialNo)?.downloadStatus == DownloadStatus.downloaded,
+        hasImageUrl: info.imageAtSync(serialNo) != null,
+        hasHref: info.imageHrefs[serialNo] != null,
+      )) {
         processImage(serialNo);
       }
+    }
+  }
+
+  void _submitDownloadTask(int serialNo) {
+    gallery.scheduler.markDownloadQueued(serialNo);
+    _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+    if (_service._liveInfoOrSkip(gallery.gid, DownloadStatus.downloading) == null) {
+      gallery.scheduler.downloadTaskFinished(serialNo);
     }
   }
 
@@ -216,7 +228,7 @@ class _GalleryDownloadTaskRunner {
       if (!reParse && galleryDownloadInfo.imageAtSync(serialNo) != null) {
         scheduler.urlParseFinished(serialNo);
         if (galleryDownloadInfo.imageAtSync(serialNo)?.downloadStatus != DownloadStatus.downloaded) {
-          return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+          _submitDownloadTask(serialNo);
         }
         return;
       }
@@ -289,12 +301,22 @@ class _GalleryDownloadTaskRunner {
       scheduler.urlParseFinished(serialNo);
 
       /// Next step: download image
-      return _service._submitImageTask(gallery, serialNo, () => downloadImageTask(serialNo), isImageBytes: true);
+      _submitDownloadTask(serialNo);
+      return;
     };
   }
 
   AsyncTask<void> downloadImageTask(int serialNo) {
     return () async {
+      try {
+        await _downloadImageTaskBody(serialNo);
+      } finally {
+        gallery.scheduler.downloadTaskFinished(serialNo);
+      }
+    };
+  }
+
+  Future<void> _downloadImageTaskBody(int serialNo) async {
       if (_service._taskHasBeenPausedOrRemoved(gallery)) {
         return;
       }
@@ -308,6 +330,10 @@ class _GalleryDownloadTaskRunner {
       /// bail out; the re-parse path will re-submit when ready.
       final GalleryImage? image = galleryDownloadInfo.imageAtSync(serialNo) ?? await galleryDownloadInfo.imageAt(serialNo);
       if (image == null || _service._taskHasBeenPausedOrRemoved(gallery)) {
+        return;
+      }
+
+      if (image.downloadStatus == DownloadStatus.downloaded) {
         return;
       }
 
@@ -402,7 +428,6 @@ class _GalleryDownloadTaskRunner {
       await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloaded);
 
       await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
-    };
   }
 
   /// the image's url may be invalid, try re-parse and then download, eg. reparse token

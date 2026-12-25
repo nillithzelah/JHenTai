@@ -27,6 +27,9 @@ class GalleryDownloadScheduler {
   /// serialNos with a URL-parse task already queued or running.
   final Set<int> queuedUrlParses = <int>{};
 
+  /// serialNos with a byte-download task already queued or running.
+  final Set<int> queuedDownloads = <int>{};
+
   int hrefPageIndex(int serialNo, [int? thumbsPerPage]) {
     final int size = thumbsPerPage ?? thumbnailsCountPerPage;
     if (size <= 0) {
@@ -51,6 +54,9 @@ class GalleryDownloadScheduler {
       return GalleryImageWork.none;
     }
     if (hasImageUrl) {
+      if (!queuedDownloads.add(serialNo)) {
+        return GalleryImageWork.none;
+      }
       return GalleryImageWork.downloadBytes;
     }
     if (hasHref) {
@@ -101,9 +107,29 @@ class GalleryDownloadScheduler {
     queuedUrlParses.remove(serialNo);
   }
 
+  void downloadTaskFinished(int serialNo) {
+    queuedDownloads.remove(serialNo);
+  }
+
   /// nl / retry path submits URL parse without [nextWork].
   void markUrlParseQueued(int serialNo) {
     queuedUrlParses.add(serialNo);
+  }
+
+  /// Direct download submit (URL parse finished, retry) without [nextWork].
+  void markDownloadQueued(int serialNo) {
+    queuedDownloads.add(serialNo);
+  }
+
+  /// After a thumbnail page fills, only images that still lack href, URL, and
+  /// bytes should be reconsidered. Images restored from DB already have URLs
+  /// while [hasHref] is still false until that page is parsed.
+  bool needsHrefReconsider({
+    required bool downloaded,
+    required bool hasImageUrl,
+    required bool hasHref,
+  }) {
+    return !downloaded && !hasImageUrl && !hasHref;
   }
 
   /// Call when the site's actual thumbs-per-page differs from the estimate so
@@ -118,5 +144,6 @@ class GalleryDownloadScheduler {
   void resetQueues() {
     queuedHrefPages.clear();
     queuedUrlParses.clear();
+    queuedDownloads.clear();
   }
 }
