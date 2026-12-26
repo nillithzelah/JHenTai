@@ -866,6 +866,7 @@ favnote：匹配收藏备注
       'invalidParam': '无效参数',
       'invalidApiKey': '无效的 API Key',
       'banned': '您已被封禁',
+      'banRemainingHint': '下载已暂停，将在 @remaining 后自动继续',
       'fetchGalleryInfoFailed': '获取画廊信息失败',
       'insufficientGP': 'GP不足',
       'parseFailed': '解析失败',
