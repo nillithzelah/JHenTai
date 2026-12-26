@@ -866,6 +866,7 @@ favnote：配對收藏備註
       'invalidParam': '無效參數',
       'invalidApiKey': '無效的 API 金鑰',
       'banned': '您已被封禁',
+      'banRemainingHint': '下載已暫停，將在 @remaining 後自動繼續',
       'fetchGalleryInfoFailed': '獲取畫廊資訊失敗',
       'insufficientGP': 'GP 不足',
       'parseFailed': '解析失敗',

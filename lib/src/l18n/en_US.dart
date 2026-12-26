@@ -861,6 +861,7 @@ class en_US {
       'invalidParam': 'Invalid parameter',
       'invalidApiKey': 'Invalid API key',
       'banned': 'You have been banned',
+      'banRemainingHint': 'Downloads are paused and will resume automatically in @remaining',
       'fetchGalleryInfoFailed': 'Failed to get gallery info',
       'insufficientGP': 'Insufficient GP',
       'parseFailed': 'Parse failed',

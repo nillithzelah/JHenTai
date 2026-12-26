@@ -102,7 +102,7 @@ void main() {
       expect(ForkUpdateConsts.releasesPageUrl.contains('jiangtian616'), isFalse);
       expect(isForkReleasesApiUrl(ForkUpdateConsts.releasesApiUrl), isTrue);
       expect(isForkReleasesApiUrl('https://api.github.com/repos/jiangtian616/JHenTai/releases'), isFalse);
-      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.27-2026-12-25');
+      expect(ForkUpdateConsts.sourceReleaseTag, 'quota-ui-8.0.28-2026-12-27');
       expect(ForkUpdateConsts.domesticCdnHost, 'www.wubug.cc');
       expect(ForkUpdateConsts.domesticCdnBaseUrl, 'https://www.wubug.cc/dl');
       expect(ForkUpdateConsts.domesticCdnBaseUrl.contains('://wubug.cc'), isFalse);
@@ -113,17 +113,17 @@ void main() {
         releaseJson(
           id: 1001,
           tag: ForkUpdateConsts.sourceReleaseTag,
-          publishedAt: '2026-12-25T07:00:00Z',
+          publishedAt: '2026-12-27T07:00:00Z',
           assets: [
-            asset(name: 'JHenTai-8.0.27.354-arm64-v8a-quotaui.apk'),
+            asset(name: 'JHenTai-8.0.28.355-arm64-v8a-quotaui.apk'),
           ],
         ),
       );
       expect(
         isRemoteNewer(
           current: ForkAppIdentity(
-            versionName: '8.0.27',
-            versionCode: 2354,
+            versionName: '8.0.28',
+            versionCode: 2355,
             sourceReleaseTag: ForkUpdateConsts.sourceReleaseTag,
           ),
           latest: self,
@@ -342,6 +342,45 @@ void main() {
           sourceRelease: source,
         ),
         isTrue,
+      );
+    });
+
+    test('phone on 8.0.27 (2026-12-25) sees the 8.0.28 retry fix as newer', () {
+      final ForkGithubRelease latest = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 495000001,
+          tag: ForkUpdateConsts.sourceReleaseTag,
+          publishedAt: '2026-12-27T12:00:00Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.28.355-arm64-v8a-quotaui.apk'),
+          ],
+        ),
+      );
+      final ForkGithubRelease source = ForkGithubRelease.fromJson(
+        releaseJson(
+          id: 494400001,
+          tag: 'quota-ui-8.0.27-2026-12-25',
+          publishedAt: '2026-12-26T12:47:06Z',
+          assets: [
+            asset(name: 'JHenTai-8.0.27.354-arm64-v8a-quotaui.apk'),
+          ],
+        ),
+      );
+      expect(
+        isRemoteNewer(
+          current: const ForkAppIdentity(
+            versionName: '8.0.27',
+            versionCode: 2354,
+            sourceReleaseTag: 'quota-ui-8.0.27-2026-12-25',
+          ),
+          latest: latest,
+          sourceRelease: source,
+        ),
+        isTrue,
+      );
+      expect(
+        domesticApkUrl('JHenTai-8.0.28.355-arm64-v8a-quotaui.apk'),
+        'https://www.wubug.cc/dl/JHenTai-8.0.28.355-arm64-v8a-quotaui.apk',
       );
     });
   });

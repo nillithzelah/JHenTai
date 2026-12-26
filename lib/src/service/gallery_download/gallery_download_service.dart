@@ -63,6 +63,7 @@ import 'eh_image_exception_matcher.dart';
 import 'gallery_download_completion.dart';
 import 'gallery_download_scheduler.dart';
 import 'gallery_download_watchdog.dart';
+import 'gallery_image_retry_policy.dart';
 import '../../utils/sqlite_exception_util.dart';
 
 part 'gallery_download_task_runner.dart';
@@ -155,6 +156,22 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   final Map<int, int> _watchdogRecoveryCount = <int, int>{};
   final Map<int, DateTime> _watchdogLastRecoveryAt = <int, DateTime>{};
 
+  /// Back-off waits before an image's next task is submitted, by gid+serialNo.
+  final Map<(int, int), Timer> _imageBackoffTimers = <(int, int), Timer>{};
+
+  /// Delayed gallery-level retry rounds, by gid.
+  final Map<int, Timer> _galleryRetryTimers = <int, Timer>{};
+
+  /// Debounced "is nothing but failed images left?" checks, by gid.
+  final Map<int, Timer> _settleTimers = <int, Timer>{};
+
+  /// End of the site's temporary IP ban while it is known to be running.
+  DateTime? _bannedUntil;
+
+  /// Galleries the ban interrupted; resumed once it expires.
+  List<int> _banInterruptedGids = <int>[];
+  Timer? _banResumeTimer;
+
   int get activeDownloadCount =>
       galleryDownloadInfos.values.where((g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading).length;
 
@@ -200,12 +217,26 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
     _downloadWatchdogTimer?.cancel();
     _downloadSettingListener?.dispose();
+    for (final Timer timer in _imageBackoffTimers.values) {
+      timer.cancel();
+    }
+    for (final Timer timer in _galleryRetryTimers.values) {
+      timer.cancel();
+    }
+    for (final Timer timer in _settleTimers.values) {
+      timer.cancel();
+    }
+    _banResumeTimer?.cancel();
   }
 
   bool containGallery(int gid) => galleryDownloadInfos.containsKey(gid);
 
   Future<void> downloadGallery(GalleryDownloadRequest request) async {
     if (containGallery(request.gid)) {
+      return;
+    }
+
+    if (_blockedByBan()) {
       return;
     }
 
@@ -233,6 +264,12 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     _watchdogLastRecoveryAt.remove(info.gid);
     quotaLimited = false;
 
+    /// A (re)start opens a new retry round: every image gets its attempts back.
+    _cancelBackoffTimers(info);
+    info.imageFailures.clear();
+    info.failedSerialNos.clear();
+    info.hasFailedImages = false;
+
     /// Pre-load full images so synchronous reads during download (e.g.
     /// `_downloadImageTask` reading `image.url`) work without per-call awaits.
     await info.ensureImagesLoaded();
@@ -252,11 +289,21 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   /// watchdog recovery cannot UNIQUE-insert or leak slots against the old
   /// pipeline. In-flight tasks see [GalleryDownloadInfo.pipelineEpoch] change
   /// and skip their `finished` callbacks.
+  ///
+  /// Back-off timers are left alone: callers decide whether a new round starts
+  /// ([_cancelBackoffTimers]) or the waits should survive (watchdog recovery).
   void _invalidateInFlightPipeline(GalleryDownloadInfo info) {
     info.pipelineEpoch++;
     _cancelGalleryExecutorTasks(info);
     info.tasks.clear();
     info.scheduler.resetQueues();
+  }
+
+  void _cancelBackoffTimers(GalleryDownloadInfo info) {
+    for (final (int, int) key in _imageBackoffTimers.keys.where(((int, int) key) => key.$1 == info.gid).toList()) {
+      _imageBackoffTimers.remove(key)?.cancel();
+    }
+    info.pendingBackoff.clear();
   }
 
   /// Convert a [GalleryDownloadRequest] BO to the DB-row shape for internal
@@ -339,6 +386,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       info.downloadProgress.downloadStatus = DownloadStatus.paused;
 
       _invalidateInFlightPipeline(info);
+      _cancelBackoffTimers(info);
       info.cancelToken.cancel();
       info.speedComputer.pause();
 
@@ -400,6 +448,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     update(['$galleryDownloadProgressId::${gallery.gid}']);
 
     _invalidateInFlightPipeline(galleryDownloadInfo);
+    _cancelBackoffTimers(galleryDownloadInfo);
     galleryDownloadInfo.cancelToken.cancel();
     galleryDownloadInfo.speedComputer.pause();
 
@@ -425,6 +474,10 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   Future<void> resumeAllDownloadGallery() async {
+    if (_blockedByBan()) {
+      return;
+    }
+
     final List<GalleryDownloadInfo> resumable = galleryDownloadInfos.values.where((g) {
       final DownloadStatus status = g.downloadProgress.downloadStatus;
       return status == DownloadStatus.paused ||
@@ -447,7 +500,17 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
   }
 
-  Future<void> resumeDownloadGallery(GalleryDownloadInfo gallery) async {
+  Future<void> resumeDownloadGallery(GalleryDownloadInfo gallery, {bool automatic = false}) async {
+    /// A pending automatic round is replaced by this resume either way.
+    _galleryRetryTimers.remove(gallery.gid)?.cancel();
+    if (!automatic) {
+      /// The user asked for it: the automatic rounds start over.
+      gallery.autoRetryRound = 0;
+      if (_blockedByBan()) {
+        return;
+      }
+    }
+
     GalleryDownloadInfo galleryDownloadInfo = galleryDownloadInfos[gallery.gid]!;
     GalleryDownloadProgress downloadProgress = galleryDownloadInfo.downloadProgress;
 
@@ -593,6 +656,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   Future<void> reDownloadGallery(GalleryDownloadInfo gallery) async {
     log.info('Re-download gallery: ${gallery.gid}');
 
+    /// Checked before anything is deleted: a banned IP could not download it.
+    if (_blockedByBan()) {
+      return;
+    }
+
     GalleryDownloadRequest request = gallery.toGalleryDownloadRequest();
     await deleteGallery(gallery);
 
@@ -605,11 +673,19 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       return;
     }
 
+    if (_blockedByBan()) {
+      return;
+    }
+
     await gallery.ensureImagesLoaded();
     GalleryImage? image = gallery.imageAtSync(serialNo);
     final DownloadStatus originalGalleryStatus = gallery.downloadProgress.downloadStatus;
 
     log.info('Re-download image, gid: $gid, index: $serialNo');
+
+    /// Asked for by hand: the image starts a fresh round of attempts.
+    gallery.imageFailures.remove(serialNo);
+    gallery.failedSerialNos.remove(serialNo);
 
     /// Missing slots (never parsed) and incomplete galleries that were
     /// mis-marked completed still need a retry path. Re-open the gallery
@@ -682,7 +758,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
     gallery.scheduler.downloadTaskFinished(serialNo);
     gallery.scheduler.urlParseFinished(serialNo);
-    _GalleryDownloadTaskRunner(this, gallery)._reParseImageUrlAndDownload(serialNo);
+    _GalleryDownloadTaskRunner(this, gallery)._reParseImageUrlAndDownload(serialNo, countFailure: false);
 
     /// If the gallery had been paused / falsely completed, restart the rest of
     /// the pipeline so other failed or paused images are not left behind.
@@ -1195,8 +1271,8 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   void _submitTask({required int gid, required int priority, required AsyncTask<void> task, EHExecutor? executor}) {
     galleryDownloadInfos[gid]?.tasks.add(task);
 
-    (executor ?? parseExecutor).scheduleTask(priority, task).then((_) => galleryDownloadInfos[gid]?.tasks.remove(task)).onError((e, stackTrace) {
-      galleryDownloadInfos[gid]?.tasks.remove(task);
+    (executor ?? parseExecutor).scheduleTask(priority, task).then((_) => _untrackTask(gid, task)).onError((e, stackTrace) {
+      _untrackTask(gid, task);
       if (e is! CancelException) {
         log.error('Executor exception!', e, stackTrace);
         log.download('Executor task failed gid=$gid type=${e.runtimeType}');
@@ -1204,6 +1280,21 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       }
       return null;
     });
+  }
+
+  void _untrackTask(int gid, AsyncTask<void> task) {
+    final GalleryDownloadInfo? info = galleryDownloadInfos[gid];
+    if (info == null) {
+      return;
+    }
+    info.tasks.remove(task);
+
+    /// Later images may have finished after one gave up: when nothing is left
+    /// to schedule, decide the gallery's fate now instead of leaving it to
+    /// the watchdog's idle rule.
+    if (info.hasFailedImages && info.tasks.isEmpty && info.pendingBackoff.isEmpty) {
+      _scheduleSettleCheck(info);
+    }
   }
 
   /// Shortcut for the common pattern: compute image priority, build the task, submit.
@@ -1292,7 +1383,214 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     if (message != null) {
       snack('error'.tr, message, isShort: true);
     }
+    if (siteType == EHSiteExceptionType.banned) {
+      _onBanned(message);
+    }
     return pauseAll ? pauseAllDownloadGallery() : pauseDownloadGallery(gallery);
+  }
+
+  /// The site banned this IP for a known time. Remember the end of the ban so
+  /// manual retries can be refused meanwhile (they would only hit the ban
+  /// page again and may extend it), and resume what the ban interrupted once
+  /// it is over — nobody wants to come back at 3 a.m. to press "resume".
+  void _onBanned(String? message) {
+    final Duration? remaining = message == null ? null : parseEHBanRemaining(message);
+    if (remaining == null) {
+      _bannedUntil = null;
+      _banResumeTimer?.cancel();
+      _banInterruptedGids = <int>[];
+      return;
+    }
+
+    /// Small margin: the page was rendered a moment before we parsed it.
+    const Duration margin = Duration(seconds: 20);
+    _bannedUntil = DateTime.now().add(remaining + margin);
+    _banInterruptedGids = galleryDownloadInfos.values
+        .where((GalleryDownloadInfo g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading)
+        .map((GalleryDownloadInfo g) => g.gid)
+        .toList();
+
+    log.warning(
+      'Site banned this IP for ${remaining.inMinutes} min; ${_banInterruptedGids.length} gallery download(s) will be paused and resumed when the ban ends',
+    );
+
+    _banResumeTimer?.cancel();
+    _banResumeTimer = Timer(remaining + margin, () async {
+      _bannedUntil = null;
+      final List<int> gids = _banInterruptedGids;
+      _banInterruptedGids = <int>[];
+      for (final int gid in gids) {
+        final GalleryDownloadInfo? info = galleryDownloadInfos[gid];
+        /// Only what is still waiting exactly as the ban left it: the user
+        /// may have deleted it or started something else in the meantime.
+        if (info != null && info.downloadProgress.downloadStatus == DownloadStatus.paused) {
+          await resumeDownloadGallery(info, automatic: true);
+        }
+      }
+    });
+  }
+
+  DateTime? _banToastAt;
+
+  /// True while the site's temporary ban is known to be running. Tells the
+  /// user how long is left, at most once every few seconds.
+  bool _blockedByBan() {
+    final DateTime? until = _bannedUntil;
+    if (until == null) {
+      return false;
+    }
+    final Duration remaining = until.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      _bannedUntil = null;
+      return false;
+    }
+    final DateTime now = DateTime.now();
+    if (_banToastAt == null || now.difference(_banToastAt!) >= const Duration(seconds: 5)) {
+      _banToastAt = now;
+      toast('${'banned'.tr}: ${'banRemainingHint'.trParams({'remaining': _formatDuration(remaining)})}');
+    }
+    return true;
+  }
+
+  static String _formatDuration(Duration duration) {
+    final int seconds = duration.inSeconds;
+    final int hours = seconds ~/ 3600;
+    final int minutes = (seconds % 3600) ~/ 60;
+    final String mm = minutes.toString().padLeft(2, '0');
+    final String ss = (seconds % 60).toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$mm:$ss' : '$minutes:$ss';
+  }
+
+  /// Counts one failed attempt (parse or download) of [serialNo] in the
+  /// current retry round. True when the image has to be given up.
+  bool _registerImageFailure(GalleryDownloadInfo info, int serialNo, String stage) {
+    final int failures = (info.imageFailures[serialNo] ?? 0) + 1;
+    info.imageFailures[serialNo] = failures;
+    if (GalleryImageRetryPolicy.shouldGiveUp(failures)) {
+      log.warning('Download image given up gid=${info.gid} serialNo=$serialNo after $failures failed attempts (last: $stage)');
+      return true;
+    }
+    return false;
+  }
+
+  /// The image exhausted its attempts for this round: park it as failed so
+  /// the rest of the gallery (and the queue) moves on. Images that never got
+  /// a row are only remembered in memory; a later round parses them again.
+  Future<void> _giveUpImage(GalleryDownloadInfo gallery, int serialNo) async {
+    gallery.imageFailures.remove(serialNo);
+    gallery.failedSerialNos.add(serialNo);
+    gallery.hasFailedImages = true;
+    gallery.scheduler.releaseImageWork(serialNo);
+
+    final GalleryDownloadInfo? info = _liveInfoOrSkip(gallery.gid, DownloadStatus.downloading);
+    if (info == null) {
+      return;
+    }
+    final GalleryImage? image = info.imageAtSync(serialNo);
+    if (image != null) {
+      await _updateImageStatus(info, image, serialNo, DownloadStatus.downloadFailed);
+    }
+    _scheduleSettleCheck(info);
+  }
+
+  /// Re-check a moment later: the task that gave up is still tracked now.
+  void _scheduleSettleCheck(GalleryDownloadInfo info) {
+    _settleTimers.remove(info.gid)?.cancel();
+    _settleTimers[info.gid] = Timer(const Duration(seconds: 2), () {
+      _settleTimers.remove(info.gid);
+      unawaited(_settleGalleryIfIdle(info.gid));
+    });
+  }
+
+  /// A gallery whose remaining images all failed this round has nothing left
+  /// to schedule. Mark it [DownloadStatus.downloadFailed]: the queue moves
+  /// on, the user sees why, the watchdog stops looking at it, and the next
+  /// automatic round (if any) is queued.
+  Future<void> _settleGalleryIfIdle(int gid) async {
+    final GalleryDownloadInfo? info = _liveInfoOrSkip(gid, DownloadStatus.downloading);
+    if (info == null || info.tasks.isNotEmpty || info.pendingBackoff.isNotEmpty) {
+      return;
+    }
+
+    await info.ensureImagesLoaded();
+    if (_liveInfoOrSkip(gid, DownloadStatus.downloading) == null) {
+      return;
+    }
+
+    int incompleteCount = 0;
+    int failedCount = 0;
+    for (int serialNo = 0; serialNo < info.pageCount; serialNo++) {
+      final DownloadStatus? status = info.imageAtSync(serialNo)?.downloadStatus;
+      if (status == DownloadStatus.downloaded) {
+        continue;
+      }
+      incompleteCount++;
+      if (status == DownloadStatus.downloadFailed || info.failedSerialNos.contains(serialNo)) {
+        failedCount++;
+      }
+    }
+    if (!GalleryImageRetryPolicy.allRemainingFailed(incompleteCount: incompleteCount, failedCount: failedCount)) {
+      return;
+    }
+
+    info.speedComputer.pause();
+    if (!await _updateGalleryDownloadStatus(info, DownloadStatus.downloadFailed, fromStatus: DownloadStatus.downloading)) {
+      return;
+    }
+
+    log.warning('Gallery download ended with $failedCount failed image(s) of ${info.pageCount}: gid=${info.gid}');
+    update(['$galleryDownloadProgressId::${info.gid}']);
+
+    final Duration? nextDelay = GalleryImageRetryPolicy.nextGalleryRetryDelay(info.autoRetryRound);
+    if (nextDelay == null) {
+      toast('${'downloadFailed'.tr}: $failedCount/${info.pageCount}');
+      return;
+    }
+    info.autoRetryRound++;
+    log.warning('Gallery gid=${info.gid}: automatic retry round ${info.autoRetryRound} in ${nextDelay.inSeconds}s');
+    _galleryRetryTimers[info.gid] = Timer(nextDelay, () {
+      _galleryRetryTimers.remove(info.gid);
+      final GalleryDownloadInfo? live = galleryDownloadInfos[info.gid];
+      /// The user may have resumed it by hand or deleted it meanwhile.
+      if (live != null && live.downloadProgress.downloadStatus == DownloadStatus.downloadFailed) {
+        unawaited(resumeDownloadGallery(live, automatic: true));
+      }
+    });
+  }
+
+  /// Submit a URL-parse task for [serialNo] now, or — after a back-off
+  /// [delay] — once the wait is over. The caller reserved the scheduler slot
+  /// (a parse task, always: only re-parses back off); the wait itself counts
+  /// as waiting work for the watchdog, so a gallery that is only backing off
+  /// is not mistaken for a stalled one.
+  bool _submitImageTaskAfter(GalleryDownloadInfo gallery, int serialNo, Duration delay, AsyncTask<void> Function() taskBuilder) {
+    if (delay <= Duration.zero) {
+      return _submitImageTask(gallery, serialNo, taskBuilder);
+    }
+
+    final GalleryDownloadInfo? info = _liveInfoOrSkip(gallery.gid, DownloadStatus.downloading);
+    if (info == null) {
+      return false;
+    }
+    final (int, int) key = (info.gid, serialNo);
+    _imageBackoffTimers.remove(key)?.cancel();
+    info.pendingBackoff.add(serialNo);
+    _imageBackoffTimers[key] = Timer(delay, () {
+      _imageBackoffTimers.remove(key);
+      info.pendingBackoff.remove(serialNo);
+      /// Paused, resumed or deleted meanwhile: a pause leaves the image for
+      /// the user, a resume re-dispatches everything itself.
+      if (_taskHasBeenPausedOrRemoved(info)) {
+        return;
+      }
+      /// A watchdog recovery in between cleared the scheduler locks; take the
+      /// slot again so nothing else submits this image in parallel.
+      info.scheduler.markUrlParseQueued(serialNo);
+      if (!_submitImageTask(gallery, serialNo, taskBuilder)) {
+        info.scheduler.releaseImageWork(serialNo);
+      }
+    });
+    return true;
   }
 
   bool _taskHasBeenPausedOrRemoved(GalleryDownloadInfo gallery) {
@@ -1578,6 +1876,10 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
   void _clearGalleryInfoInMemory(GalleryDownloadInfo gallery) {
     _metadataStore.cancel(gallery.gid);
+    _galleryRetryTimers.remove(gallery.gid)?.cancel();
+    _settleTimers.remove(gallery.gid)?.cancel();
+    _banInterruptedGids.remove(gallery.gid);
+    _cancelBackoffTimers(gallery);
     GalleryDownloadInfo? galleryDownloadInfo = galleryDownloadInfos.remove(gallery.gid);
     galleryDownloadInfo?._speedComputer?.dispose();
 
@@ -1780,11 +2082,15 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
         }
 
         final ({int running, int waiting}) taskCounts = _galleryTaskCounts(gallery);
+        /// A back-off wait is work the gallery is still going to do: count it
+        /// like a queued task so the watchdog calls the gallery "all-waiting"
+        /// rather than "idle".
+        final int backingOff = gallery.pendingBackoff.length;
         final GalleryDownloadWatchdogAction action = GalleryDownloadWatchdog.evaluate(
           galleryDownloading: true,
           incompleteCount: incompleteCount,
-          galleryTaskCount: gallery.tasks.length,
-          waitingTaskCount: taskCounts.waiting,
+          galleryTaskCount: gallery.tasks.length + backingOff,
+          waitingTaskCount: taskCounts.waiting + backingOff,
           bytesPerSecond: gallery.speedComputer.bytesPerSecond,
           hasZeroByteIncomplete: hasZeroByteIncomplete,
           now: now,
@@ -1798,8 +2104,8 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
         }
 
         final String state = GalleryDownloadWatchdog.describeState(
-          galleryTaskCount: gallery.tasks.length,
-          waitingTaskCount: taskCounts.waiting,
+          galleryTaskCount: gallery.tasks.length + backingOff,
+          waitingTaskCount: taskCounts.waiting + backingOff,
           hasZeroByteIncomplete: hasZeroByteIncomplete,
           idle: now.difference(gallery.lastProgressAt),
         );
@@ -1872,6 +2178,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     );
 
     _invalidateInFlightPipeline(gallery);
+    /// The waits survive this recovery (see the loop below), so their slots
+    /// have to survive the queue reset too.
+    for (final int serialNo in gallery.pendingBackoff) {
+      gallery.scheduler.markUrlParseQueued(serialNo);
+    }
     gallery.cancelToken.cancel();
     gallery.cancelToken = CancelToken();
     gallery.speedComputer.start();
@@ -1898,6 +2209,18 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
         continue;
       }
 
+      /// An image that used up its attempts stays parked until the gallery's
+      /// next retry round; re-dispatching it here would hand it a fresh set.
+      if (image?.downloadStatus == DownloadStatus.downloadFailed || gallery.failedSerialNos.contains(serialNo)) {
+        continue;
+      }
+
+      /// An image waiting out its back-off keeps its timer: re-dispatching it
+      /// now would only turn the wait back into a tight retry loop.
+      if (gallery.pendingBackoff.contains(serialNo)) {
+        continue;
+      }
+
       if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
         if (_deleteZeroByteResidue(gallery, image, serialNo)) {
           deletedZeroByte++;
@@ -1916,7 +2239,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
       if (reparse && image != null) {
         log.download('Watchdog reparse gid=${gallery.gid} serialNo=$serialNo');
-        await runner._reParseImageUrlAndDownload(serialNo);
+        await runner._reParseImageUrlAndDownload(serialNo, countFailure: false);
       } else {
         await runner.processImage(serialNo);
       }
@@ -2118,6 +2441,25 @@ class GalleryDownloadInfo implements Comparable<GalleryDownloadInfo> {
   /// Bumped when the pipeline is invalidated (pause, restart, watchdog) so
   /// in-flight tasks do not release scheduler slots belonging to the new run.
   int pipelineEpoch = 0;
+
+  /// Consecutive failed attempts (parse or download) per image in the current
+  /// retry round; see [GalleryImageRetryPolicy].
+  final Map<int, int> imageFailures = <int, int>{};
+
+  /// Images that used up their attempts this round. Mirrors the
+  /// `downloadFailed` rows, plus images that never got a row because their
+  /// page could not be parsed at all.
+  final Set<int> failedSerialNos = <int>{};
+
+  /// True once any image has been given up in this round, until the next one.
+  bool hasFailedImages = false;
+
+  /// Retry rounds started automatically so far (a manual resume resets it).
+  int autoRetryRound = 0;
+
+  /// serialNos whose next task is scheduled after a back-off delay rather
+  /// than queued in an executor. Counted as waiting work by the watchdog.
+  final Set<int> pendingBackoff = <int>{};
 
   DateTime lastProgressAt = DateTime.now();
 

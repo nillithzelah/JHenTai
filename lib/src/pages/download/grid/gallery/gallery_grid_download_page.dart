@@ -284,6 +284,8 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
       child: GetBuilder<GalleryDownloadService>(
         id: '${logic.downloadService.galleryDownloadProgressId}::${gallery.gid}',
         builder: (_) => Text(
+          /// "Failed" is spelled out: the play icon alone reads as "paused".
+          '${downloadProgress.downloadStatus == DownloadStatus.downloadFailed ? '${'downloadFailed'.tr}  ' : ''}'
           '${downloadProgress.curCount} / ${downloadProgress.totalCount}',
           style: const TextStyle(fontSize: UIConfig.downloadPageGridViewInfoTextSize, color: UIConfig.downloadPageGridTextColor),
         ),

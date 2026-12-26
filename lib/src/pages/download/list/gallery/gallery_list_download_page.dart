@@ -479,6 +479,13 @@ class GalleryListDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
                       style: TextStyle(fontSize: UIConfig.downloadPageCardTextSize, color: UIConfig.downloadPageCardTextColor(context)),
                     ),
                   ),
+                /// A gallery parked with failed images would look merely
+                /// paused (same play icon); say what happened.
+                if (downloadProgress.downloadStatus == DownloadStatus.downloadFailed)
+                  Text(
+                    'downloadFailed'.tr,
+                    style: TextStyle(fontSize: UIConfig.downloadPageCardTextSize, color: UIConfig.alertColor(context)),
+                  ).marginOnly(right: 8),
                 const Expanded(child: SizedBox()),
                 Text(
                   '${downloadProgress.curCount}/${downloadProgress.totalCount}',

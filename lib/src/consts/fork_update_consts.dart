@@ -24,7 +24,7 @@ class ForkUpdateConsts {
   /// 8.0.27), while tags look like `quota-ui-2026-12-23`. This constant is the
   /// running app's identity when comparing against GitHub `published_at`.
   /// It has to equal the tag the matching APK is published under.
-  static const String sourceReleaseTag = 'quota-ui-8.0.27-2026-12-25';
+  static const String sourceReleaseTag = 'quota-ui-8.0.28-2026-12-27';
 
   static const String userAgent = 'JHenTai-QuotaUI-Update (nillithzelah/JHenTai)';
 }

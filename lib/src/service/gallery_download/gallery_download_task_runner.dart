@@ -297,7 +297,13 @@ class _GalleryDownloadTaskRunner {
         }
         log.download('Parse image url failed, resubmit. gid=${gallery.gid} serialNo=$serialNo type=${e.type}');
         scheduler.markUrlParseQueued(serialNo);
-        if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true))) {
+        if (_service._registerImageFailure(galleryDownloadInfo, serialNo, 'parse ${e.type}')) {
+          return _service._giveUpImage(gallery, serialNo);
+        }
+        final int failures = galleryDownloadInfo.imageFailures[serialNo]!;
+        final Duration delay = GalleryImageRetryPolicy.delayFor(failures);
+        log.download('Parse image url retry in ${delay.inSeconds}s. gid=${gallery.gid} serialNo=$serialNo failures=$failures');
+        if (!_service._submitImageTaskAfter(gallery, serialNo, delay, () => parseImageUrlTask(serialNo, reParse: true))) {
           scheduler.urlParseFinished(serialNo);
         }
         return;
@@ -523,12 +529,22 @@ class _GalleryDownloadTaskRunner {
   }
 
   /// the image's url may be invalid, try re-parse and then download, eg. reparse token
-  Future<void> _reParseImageUrlAndDownload(int serialNo) async {
+  ///
+  /// [countFailure] is false for paths that are not the image's own failure
+  /// (a manual re-download, a watchdog re-dispatch).
+  Future<void> _reParseImageUrlAndDownload(int serialNo, {bool countFailure = true}) async {
     if (_service._taskHasBeenPausedOrRemoved(gallery)) {
       return;
     }
 
     GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
+
+    /// Bounded: an image whose nodes stay unreachable is parked as failed
+    /// after [GalleryImageRetryPolicy.maxAttemptsPerRound] attempts instead of
+    /// keeping its gallery in `downloading` for good.
+    if (countFailure && _service._registerImageFailure(galleryDownloadInfo, serialNo, 'download')) {
+      return _service._giveUpImage(gallery, serialNo);
+    }
 
     log.download('Reparse image url, gid=${gallery.gid} serialNo=$serialNo');
     String? reloadKey = galleryDownloadInfo.imageAtSync(serialNo)?.reloadKey;
@@ -545,7 +561,12 @@ class _GalleryDownloadTaskRunner {
     /// has parsed href => parse url
     if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
       galleryDownloadInfo.scheduler.markUrlParseQueued(serialNo);
-      if (!_service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo, reParse: true, reloadKey: reloadKey))) {
+
+      /// Back off before the re-parse, growing with each failure: the parse
+      /// is a gallery page request, and a dead H@H node used to buy one every
+      /// few seconds per image for as long as the app ran.
+      final Duration delay = countFailure ? GalleryImageRetryPolicy.delayFor(galleryDownloadInfo.imageFailures[serialNo] ?? 1) : Duration.zero;
+      if (!_service._submitImageTaskAfter(gallery, serialNo, delay, () => parseImageUrlTask(serialNo, reParse: true, reloadKey: reloadKey))) {
         galleryDownloadInfo.scheduler.urlParseFinished(serialNo);
       }
       return;
