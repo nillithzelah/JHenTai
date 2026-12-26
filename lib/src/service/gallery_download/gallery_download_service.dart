@@ -143,6 +143,12 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   Worker? _downloadSettingListener;
   Timer? _downloadWatchdogTimer;
 
+  /// Start of the previous watchdog tick and of the pass it launched. A gap
+  /// far longer than [GalleryDownloadWatchdog.checkInterval] means the
+  /// process itself did not run (see [GalleryDownloadWatchdog.wasSuspended]).
+  DateTime? _lastWatchdogTickAt;
+  DateTime? _watchdogPassStartedAt;
+
   /// True after a 509 / image-quota site error until the user resumes.
   bool quotaLimited = false;
 
@@ -1164,6 +1170,8 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     );
 
     _downloadWatchdogTimer?.cancel();
+    _lastWatchdogTickAt = null;
+    _watchdogPassStartedAt = null;
     _downloadWatchdogTimer = Timer.periodic(GalleryDownloadWatchdog.checkInterval, (_) {
       unawaited(_runDownloadWatchdog());
     });
@@ -1716,76 +1724,151 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
   Future<void> _runDownloadWatchdog() async {
     final DateTime now = DateTime.now();
-    final List<GalleryDownloadInfo> downloading = galleryDownloadInfos.values
-        .where((GalleryDownloadInfo g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading)
-        .toList();
-    if (downloading.isEmpty) {
+    final DateTime? lastTickAt = _lastWatchdogTickAt;
+    _lastWatchdogTickAt = now;
+
+    /// Always in the standard log (2026-12-25): a process frozen by the OS
+    /// leaves no other trace, and this is the line that tells a frozen
+    /// download from a hung one.
+    if (GalleryDownloadWatchdog.wasSuspended(lastTickAt: lastTickAt, now: now)) {
+      log.warning(
+        'Watchdog ran again ${now.difference(lastTickAt!).inSeconds}s after its previous tick: the process was suspended '
+        '(OS background freezer / device sleep), so downloads stood still',
+      );
+    }
+
+    final DateTime? passStartedAt = _watchdogPassStartedAt;
+    if (passStartedAt != null && now.difference(passStartedAt) < GalleryDownloadWatchdog.checkInterval) {
+      /// The previous pass is still draining its re-dispatch loop; a second
+      /// one would recover the same gallery on top of it. Bounded by time so a
+      /// pass stuck on an await cannot switch the watchdog off for good.
       return;
     }
+    _watchdogPassStartedAt = now;
 
-    for (final GalleryDownloadInfo gallery in downloading) {
-      if (gallery.speedComputer.bytesPerSecond > 0) {
-        gallery.markProgress();
-      }
-      await gallery.ensureImagesLoaded();
-      if (_liveInfoOrSkip(gallery.gid, DownloadStatus.downloading) == null) {
-        continue;
+    try {
+      final List<GalleryDownloadInfo> downloading = galleryDownloadInfos.values
+          .where((GalleryDownloadInfo g) => g.downloadProgress.downloadStatus == DownloadStatus.downloading)
+          .toList();
+      if (downloading.isEmpty) {
+        return;
       }
 
-      int incompleteCount = 0;
-      bool hasZeroByteIncomplete = false;
-      for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
-        final GalleryImage? image = gallery.imageAtSync(serialNo);
-        final int? fileLength = _imageFileLength(gallery, image, serialNo);
-        if (GalleryDownloadWatchdog.needsRedownload(
-          downloaded: image?.downloadStatus == DownloadStatus.downloaded,
-          fileLength: fileLength,
-        )) {
-          incompleteCount++;
-          if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
-            hasZeroByteIncomplete = true;
+      for (final GalleryDownloadInfo gallery in downloading) {
+        if (gallery.speedComputer.bytesPerSecond > 0) {
+          gallery.markProgress();
+        }
+        await gallery.ensureImagesLoaded();
+        if (_liveInfoOrSkip(gallery.gid, DownloadStatus.downloading) == null) {
+          continue;
+        }
+
+        int incompleteCount = 0;
+        bool hasZeroByteIncomplete = false;
+        for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
+          final GalleryImage? image = gallery.imageAtSync(serialNo);
+          final int? fileLength = _imageFileLength(gallery, image, serialNo);
+          if (GalleryDownloadWatchdog.needsRedownload(
+            downloaded: image?.downloadStatus == DownloadStatus.downloaded,
+            fileLength: fileLength,
+          )) {
+            incompleteCount++;
+            if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
+              hasZeroByteIncomplete = true;
+            }
           }
         }
-      }
 
-      final GalleryDownloadWatchdogAction action = GalleryDownloadWatchdog.evaluate(
-        galleryDownloading: true,
-        incompleteCount: incompleteCount,
-        galleryTaskCount: gallery.tasks.length,
-        bytesPerSecond: gallery.speedComputer.bytesPerSecond,
-        hasZeroByteIncomplete: hasZeroByteIncomplete,
-        now: now,
-        lastProgressAt: gallery.lastProgressAt,
-        lastRecoveryAt: _watchdogLastRecoveryAt[gallery.gid],
-        recoveryCount: _watchdogRecoveryCount[gallery.gid] ?? 0,
-      );
-
-      if (action == GalleryDownloadWatchdogAction.none) {
-        continue;
-      }
-      if (action == GalleryDownloadWatchdogAction.giveUp) {
-        log.download(
-          'Watchdog giving up gid=${gallery.gid} incomplete=$incompleteCount recoveries=${_watchdogRecoveryCount[gallery.gid]}',
+        final ({int running, int waiting}) taskCounts = _galleryTaskCounts(gallery);
+        final GalleryDownloadWatchdogAction action = GalleryDownloadWatchdog.evaluate(
+          galleryDownloading: true,
+          incompleteCount: incompleteCount,
+          galleryTaskCount: gallery.tasks.length,
+          waitingTaskCount: taskCounts.waiting,
+          bytesPerSecond: gallery.speedComputer.bytesPerSecond,
+          hasZeroByteIncomplete: hasZeroByteIncomplete,
+          now: now,
+          lastProgressAt: gallery.lastProgressAt,
+          lastRecoveryAt: _watchdogLastRecoveryAt[gallery.gid],
+          recoveryCount: _watchdogRecoveryCount[gallery.gid] ?? 0,
         );
-        await pauseDownloadGallery(gallery);
-        continue;
-      }
 
-      await _recoverStalledGallery(gallery, incompleteCount: incompleteCount, hasZeroByteIncomplete: hasZeroByteIncomplete);
+        if (action == GalleryDownloadWatchdogAction.none) {
+          continue;
+        }
+
+        final String state = GalleryDownloadWatchdog.describeState(
+          galleryTaskCount: gallery.tasks.length,
+          waitingTaskCount: taskCounts.waiting,
+          hasZeroByteIncomplete: hasZeroByteIncomplete,
+          idle: now.difference(gallery.lastProgressAt),
+        );
+
+        if (action == GalleryDownloadWatchdogAction.giveUp) {
+          log.warning(
+            'Watchdog giving up on gallery gid=${gallery.gid} after ${_watchdogRecoveryCount[gallery.gid]} recoveries: $state | ${executorSummary()}',
+          );
+          await pauseDownloadGallery(gallery);
+          continue;
+        }
+
+        await _recoverStalledGallery(
+          gallery,
+          incompleteCount: incompleteCount,
+          hasZeroByteIncomplete: hasZeroByteIncomplete,
+          taskCounts: taskCounts,
+        );
+      }
+    } finally {
+      _watchdogPassStartedAt = null;
     }
+  }
+
+  /// Split the gallery's tracked tasks into started and still queued. A task
+  /// that is neither (just finished, about to be untracked) counts as running,
+  /// so a busy gallery can never look starved by a finishing task.
+  ({int running, int waiting}) _galleryTaskCounts(GalleryDownloadInfo gallery) {
+    int running = 0;
+    int waiting = 0;
+    for (final AsyncTask task in gallery.tasks) {
+      if (parseExecutor.isRunning(task) || downloadExecutor.isRunning(task)) {
+        running++;
+      } else if (parseExecutor.isWaiting(task) || downloadExecutor.isWaiting(task)) {
+        waiting++;
+      } else {
+        running++;
+      }
+    }
+    return (running: running, waiting: waiting);
+  }
+
+  /// Busy / idle snapshot of both executors for the standard log.
+  String executorSummary() {
+    return 'executors: parse ${parseExecutor.runningCount} running / ${parseExecutor.waitingCount} waiting, '
+        'download ${downloadExecutor.runningCount} running / ${downloadExecutor.waitingCount} waiting';
   }
 
   Future<void> _recoverStalledGallery(
     GalleryDownloadInfo gallery, {
     required int incompleteCount,
     required bool hasZeroByteIncomplete,
+    required ({int running, int waiting}) taskCounts,
   }) async {
     final int attempt = (_watchdogRecoveryCount[gallery.gid] ?? 0) + 1;
     _watchdogRecoveryCount[gallery.gid] = attempt;
     _watchdogLastRecoveryAt[gallery.gid] = DateTime.now();
 
-    log.download(
-      'Watchdog recovering stalled gallery gid=${gallery.gid} attempt=$attempt incomplete=$incompleteCount zeroByte=$hasZeroByteIncomplete tasks=${gallery.tasks.length}',
+    /// Standard log, not verbose-only (2026-12-25): this is the line that was
+    /// missing on a real device with three galleries parked at 0 B/s. One line
+    /// per recovery, and recoveries are at least [GalleryDownloadWatchdog.minRecoveryInterval] apart.
+    log.warning(
+      'Watchdog recovering stalled gallery gid=${gallery.gid} attempt=$attempt/${GalleryDownloadWatchdog.maxRecoveriesPerGallery}: '
+      '${GalleryDownloadWatchdog.describeState(
+        galleryTaskCount: taskCounts.running + taskCounts.waiting,
+        waitingTaskCount: taskCounts.waiting,
+        hasZeroByteIncomplete: hasZeroByteIncomplete,
+        idle: DateTime.now().difference(gallery.lastProgressAt),
+      )} | ${executorSummary()}',
     );
 
     _invalidateInFlightPipeline(gallery);
@@ -1800,9 +1883,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     );
     final _GalleryDownloadTaskRunner runner = _GalleryDownloadTaskRunner(this, gallery);
 
+    int deletedZeroByte = 0;
+    int redispatched = 0;
     for (int serialNo = 0; serialNo < gallery.pageCount; serialNo++) {
       if (_taskHasBeenPausedOrRemoved(gallery)) {
-        return;
+        break;
       }
       final GalleryImage? image = gallery.imageAtSync(serialNo);
       final int? fileLength = _imageFileLength(gallery, image, serialNo);
@@ -1814,7 +1899,9 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       }
 
       if (GalleryDownloadWatchdog.shouldDeleteZeroByteResidue(fileLength)) {
-        _deleteZeroByteResidue(gallery, image, serialNo);
+        if (_deleteZeroByteResidue(gallery, image, serialNo)) {
+          deletedZeroByte++;
+        }
         if (image?.downloadStatus == DownloadStatus.downloaded) {
           await _updateImageStatus(gallery, image!, serialNo, DownloadStatus.downloading);
           if (gallery.downloadProgress.hasDownloaded[serialNo]) {
@@ -1825,6 +1912,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       }
 
       gallery.scheduler.releaseImageWork(serialNo);
+      redispatched++;
 
       if (reparse && image != null) {
         log.download('Watchdog reparse gid=${gallery.gid} serialNo=$serialNo');
@@ -1833,6 +1921,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
         await runner.processImage(serialNo);
       }
     }
+
+    log.info(
+      'Watchdog re-dispatched $redispatched image(s) of gid=${gallery.gid}: '
+      'zero-byte leftovers deleted=$deletedZeroByte, reparse=$reparse | ${executorSummary()}',
+    );
 
     update(['$galleryDownloadProgressId::${gallery.gid}']);
   }
@@ -1872,20 +1965,23 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
   }
 
-  void _deleteZeroByteResidue(GalleryDownloadInfo gallery, GalleryImage? image, int serialNo) {
+  /// Deletes the file only when it exists and is empty. Returns whether it
+  /// did; callers add the count to one summary line instead of logging per file.
+  bool _deleteZeroByteResidue(GalleryDownloadInfo gallery, GalleryImage? image, int serialNo) {
     final String? absolutePath = _imageAbsolutePath(gallery, image, serialNo);
     if (absolutePath == null) {
-      return;
+      return false;
     }
     try {
       final io.File file = io.File(absolutePath);
       if (file.existsSync() && file.lengthSync() <= 0) {
         file.deleteSync();
-        log.download('Watchdog deleted 0-byte file gid=${gallery.gid} serialNo=$serialNo');
+        return true;
       }
     } on Exception catch (e) {
-      log.download('Watchdog failed to delete 0-byte file gid=${gallery.gid} serialNo=$serialNo type=${e.runtimeType}');
+      log.warning('Watchdog could not delete a 0-byte leftover gid=${gallery.gid} serialNo=$serialNo (${e.runtimeType})');
     }
+    return false;
   }
 
   void _ensureDownloadDirExists() {

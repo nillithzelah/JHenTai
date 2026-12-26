@@ -108,136 +108,183 @@ void main() {
   group('watchdog stall detection', () {
     final DateTime t0 = DateTime.utc(2026, 12, 25, 14, 32);
 
+    /// A gallery with [incompleteCount] pages left, idle for [idle] since its
+    /// last progress, tracking [galleryTaskCount] tasks of which
+    /// [waitingTaskCount] have not started yet.
+    GalleryDownloadWatchdogAction evaluateAt(
+      Duration idle, {
+      int incompleteCount = 399,
+      int galleryTaskCount = 0,
+      int waitingTaskCount = 0,
+      int bytesPerSecond = 0,
+      bool hasZeroByteIncomplete = false,
+      DateTime? lastRecoveryAt,
+      int recoveryCount = 0,
+      bool galleryDownloading = true,
+    }) {
+      return GalleryDownloadWatchdog.evaluate(
+        galleryDownloading: galleryDownloading,
+        incompleteCount: incompleteCount,
+        galleryTaskCount: galleryTaskCount,
+        waitingTaskCount: waitingTaskCount,
+        bytesPerSecond: bytesPerSecond,
+        hasZeroByteIncomplete: hasZeroByteIncomplete,
+        now: t0.add(idle),
+        lastProgressAt: t0,
+        lastRecoveryAt: lastRecoveryAt,
+        recoveryCount: recoveryCount,
+      );
+    }
+
     test('idle executor with incomplete pages recovers after idleStallAfter', () {
-      expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 405,
-          galleryTaskCount: 0,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(seconds: 11)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
-        GalleryDownloadWatchdogAction.recover,
-      );
+      expect(evaluateAt(const Duration(seconds: 11)), GalleryDownloadWatchdogAction.recover);
     });
 
-    test('does not recover while tasks are in flight without 0-byte hung files', () {
+    test('a 0-byte leftover proves a hung download: in-flight tasks recover after hungDownloadAfter', () {
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 405,
-          galleryTaskCount: 6,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: false,
-          now: t0.add(const Duration(minutes: 4)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
+        evaluateAt(GalleryDownloadWatchdog.hungDownloadAfter - const Duration(seconds: 1),
+            galleryTaskCount: 6, hasZeroByteIncomplete: true),
         GalleryDownloadWatchdogAction.none,
-        reason: 'URL parse / healthy waiting must not look like a stall',
+      );
+      expect(
+        evaluateAt(GalleryDownloadWatchdog.hungDownloadAfter, galleryTaskCount: 6, hasZeroByteIncomplete: true),
+        GalleryDownloadWatchdogAction.recover,
       );
     });
 
-    test('hung 0-byte downloads with in-flight tasks recover after hungDownloadAfter', () {
+    test('in-flight tasks with no progress and no 0-byte file recover after hungTaskAfter', () {
+      // 2026-12-25, real device: the old rule paired "tasks tracked" with
+      // "0-byte file on disk right now"; a hung task that left no file kept
+      // its executor slot for good.
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 405,
-          galleryTaskCount: 6,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(seconds: 45)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
+        evaluateAt(GalleryDownloadWatchdog.hungTaskAfter - const Duration(seconds: 1), galleryTaskCount: 10),
+        GalleryDownloadWatchdogAction.none,
+        reason: 'generous on purpose: URL parsing and retry back-off show 0 B/s for a while',
+      );
+      expect(
+        evaluateAt(GalleryDownloadWatchdog.hungTaskAfter, galleryTaskCount: 10),
         GalleryDownloadWatchdogAction.recover,
+      );
+    });
+
+    test('one running task is enough; the rest may be queued', () {
+      expect(
+        evaluateAt(GalleryDownloadWatchdog.hungTaskAfter, galleryTaskCount: 10, waitingTaskCount: 9),
+        GalleryDownloadWatchdogAction.recover,
+      );
+    });
+
+    test('a gallery whose tasks are all still queued is starved, not stalled', () {
+      // 2026-12-25, real device: 3376859 (25 pages) and 4084672 (85 pages) sat
+      // at 0 B/s for 9+ minutes because 4241137 held every download slot.
+      // Re-dispatching only puts the same tasks back into the same queue, and
+      // six such "recoveries" would pause a healthy gallery.
+      expect(
+        evaluateAt(const Duration(minutes: 9), incompleteCount: 25, galleryTaskCount: 25, waitingTaskCount: 25),
+        GalleryDownloadWatchdogAction.none,
+      );
+      expect(
+        evaluateAt(const Duration(minutes: 9),
+            incompleteCount: 85, galleryTaskCount: 85, waitingTaskCount: 85, hasZeroByteIncomplete: true),
+        GalleryDownloadWatchdogAction.none,
+      );
+    });
+
+    test('a freshly parsed page or URL counts as progress', () {
+      expect(
+        evaluateAt(const Duration(seconds: 1), galleryTaskCount: 40, hasZeroByteIncomplete: true),
+        GalleryDownloadWatchdogAction.none,
       );
     });
 
     test('byte progress prevents a false stall', () {
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 400,
-          galleryTaskCount: 6,
-          bytesPerSecond: 1280,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(minutes: 4)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
+        evaluateAt(const Duration(minutes: 4), galleryTaskCount: 6, bytesPerSecond: 1280, hasZeroByteIncomplete: true),
         GalleryDownloadWatchdogAction.none,
       );
     });
 
     test('backs off between recoveries and gives up after the cap', () {
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 10,
-          galleryTaskCount: 0,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(seconds: 20)),
-          lastProgressAt: t0,
-          lastRecoveryAt: t0.add(const Duration(seconds: 11)),
-          recoveryCount: 1,
-        ),
+        evaluateAt(const Duration(seconds: 20), hasZeroByteIncomplete: true,
+            lastRecoveryAt: t0.add(const Duration(seconds: 11)), recoveryCount: 1),
         GalleryDownloadWatchdogAction.none,
       );
 
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 10,
-          galleryTaskCount: 0,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(minutes: 5)),
-          lastProgressAt: t0,
-          lastRecoveryAt: t0.add(const Duration(minutes: 4)),
-          recoveryCount: GalleryDownloadWatchdog.maxRecoveriesPerGallery,
-        ),
+        evaluateAt(const Duration(minutes: 5), hasZeroByteIncomplete: true,
+            lastRecoveryAt: t0.add(const Duration(minutes: 4)),
+            recoveryCount: GalleryDownloadWatchdog.maxRecoveriesPerGallery),
+        GalleryDownloadWatchdogAction.giveUp,
+      );
+    });
+
+    test('the cap applies to the no-progress stall as well', () {
+      expect(
+        evaluateAt(GalleryDownloadWatchdog.hungTaskAfter,
+            galleryTaskCount: 10, recoveryCount: GalleryDownloadWatchdog.maxRecoveriesPerGallery),
         GalleryDownloadWatchdogAction.giveUp,
       );
     });
 
     test('complete galleries and paused galleries are left alone', () {
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: true,
-          incompleteCount: 0,
-          galleryTaskCount: 0,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: false,
-          now: t0.add(const Duration(minutes: 4)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
+        evaluateAt(const Duration(minutes: 4), incompleteCount: 0, hasZeroByteIncomplete: true),
         GalleryDownloadWatchdogAction.none,
       );
       expect(
-        GalleryDownloadWatchdog.evaluate(
-          galleryDownloading: false,
-          incompleteCount: 10,
-          galleryTaskCount: 0,
-          bytesPerSecond: 0,
-          hasZeroByteIncomplete: true,
-          now: t0.add(const Duration(minutes: 4)),
-          lastProgressAt: t0,
-          lastRecoveryAt: null,
-          recoveryCount: 0,
-        ),
+        evaluateAt(const Duration(minutes: 4), hasZeroByteIncomplete: true, galleryDownloading: false),
         GalleryDownloadWatchdogAction.none,
       );
+    });
+  });
+
+  group('process suspension', () {
+    final DateTime t0 = DateTime.utc(2026, 12, 25, 16, 12);
+
+    test('a normal tick gap is not a suspension', () {
+      expect(GalleryDownloadWatchdog.wasSuspended(lastTickAt: null, now: t0), isFalse,
+          reason: 'the first tick after start has nothing to compare with');
+      expect(
+        GalleryDownloadWatchdog.wasSuspended(lastTickAt: t0, now: t0.add(GalleryDownloadWatchdog.checkInterval)),
+        isFalse,
+      );
+      expect(
+        GalleryDownloadWatchdog.wasSuspended(
+            lastTickAt: t0, now: t0.add(GalleryDownloadWatchdog.suspendedAfter - const Duration(seconds: 1))),
+        isFalse,
+      );
+    });
+
+    test('a frozen process shows up as a long gap once it runs again', () {
+      // 2026-12-25, real device: ColorOS froze the process seconds after the
+      // app went to the background (15:27 and 16:12); nothing ran until the
+      // user came back. The watchdog can only name it, not prevent it.
+      expect(
+        GalleryDownloadWatchdog.wasSuspended(lastTickAt: t0, now: t0.add(GalleryDownloadWatchdog.suspendedAfter)),
+        isTrue,
+      );
+      expect(
+        GalleryDownloadWatchdog.wasSuspended(lastTickAt: t0, now: t0.add(const Duration(minutes: 73))),
+        isTrue,
+      );
+      expect(GalleryDownloadWatchdog.suspendedAfter, const Duration(minutes: 1));
+    });
+  });
+
+  group('stall state line', () {
+    test('says which shape the gallery was in, without titles or URLs', () {
+      String state(int tasks, int waiting, bool zeroByte) => GalleryDownloadWatchdog.describeState(
+            galleryTaskCount: tasks,
+            waitingTaskCount: waiting,
+            hasZeroByteIncomplete: zeroByte,
+            idle: const Duration(seconds: 274),
+          );
+
+      expect(state(0, 0, false), 'executor-idle idle=274s tasks=0 running=0 waiting=0 zeroByte=false');
+      expect(state(25, 25, false), startsWith('all-waiting '));
+      expect(state(10, 0, true), startsWith('hung-downloads '));
+      expect(state(10, 3, false), 'no-progress idle=274s tasks=10 running=7 waiting=3 zeroByte=false');
     });
   });
 

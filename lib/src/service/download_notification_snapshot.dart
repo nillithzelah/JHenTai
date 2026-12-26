@@ -173,17 +173,18 @@ class DownloadNotificationSnapshot {
     );
   }
 
-  /// [parseBusy]: EH page/url parse tasks in the executor (running or waiting).
-  /// URL-only phases have 0 B/s but are not stalled. Hung byte downloads still
-  /// occupy [downloadBusy] and should surface as stalled after [stallAfter].
+  /// Stalled once bytes and page counts have both stood still for [stallAfter].
+  ///
+  /// There is deliberately no "URL parse executor is busy" exemption (fixed
+  /// 2026-12-25): after a full-gallery re-parse that executor stays busy for
+  /// minutes at 0 B/s, and once a parse task hangs it stays busy for good —
+  /// the shade kept saying "downloading · 0 B/s" in both cases.
   static DownloadNotificationPhase resolvePhase({
     required bool quotaPaused,
     required int taskCount,
     required int bytesPerSecond,
-    required int parseBusy,
-    required int downloadBusy,
     required DateTime now,
-    required DateTime? lastByteAt,
+    required DateTime? lastProgressAt,
     Duration stallAfter = stallVisibleAfter,
   }) {
     if (quotaPaused) {
@@ -195,10 +196,7 @@ class DownloadNotificationSnapshot {
     if (bytesPerSecond > 0) {
       return DownloadNotificationPhase.downloading;
     }
-    if (parseBusy > 0 && downloadBusy <= 0) {
-      return DownloadNotificationPhase.downloading;
-    }
-    if (lastByteAt != null && now.difference(lastByteAt) >= stallAfter) {
+    if (lastProgressAt != null && now.difference(lastProgressAt) >= stallAfter) {
       return DownloadNotificationPhase.stalled;
     }
     return DownloadNotificationPhase.downloading;
@@ -249,5 +247,48 @@ class DownloadNotificationSnapshot {
         progress == other.progress &&
         indeterminate == other.indeterminate &&
         phase == other.phase;
+  }
+}
+
+/// Tracks when download progress last moved, so the notification can tell a
+/// quiet phase from a hung one. Bytes flowing, a gallery page finishing, or an
+/// archive's byte count growing all count as progress. "A parse executor has
+/// tasks" does not: it says nothing about whether anything is moving.
+///
+/// Pure (no clocks, no timers): the service feeds every snapshot in and passes
+/// the returned time to [DownloadNotificationSnapshot.resolvePhase].
+class DownloadProgressTracker {
+  int? _lastGalleryCurCount;
+  int? _lastArchiveDownloadedBytes;
+
+  /// Time of the last observed progress; null while no task is running.
+  DateTime? lastProgressAt;
+
+  /// Forget everything; the next task starts a fresh grace window.
+  void reset() {
+    lastProgressAt = null;
+    _lastGalleryCurCount = null;
+    _lastArchiveDownloadedBytes = null;
+  }
+
+  /// Feed the latest [snapshot] taken at [now]; returns [lastProgressAt].
+  DateTime? observe(DownloadNotificationSnapshot snapshot, DateTime now) {
+    if (snapshot.taskCount <= 0) {
+      reset();
+      return null;
+    }
+
+    final int? lastGalleryCurCount = _lastGalleryCurCount;
+    final int? lastArchiveDownloadedBytes = _lastArchiveDownloadedBytes;
+    _lastGalleryCurCount = snapshot.galleryCurCount;
+    _lastArchiveDownloadedBytes = snapshot.archiveDownloadedBytes;
+
+    final bool moved = snapshot.bytesPerSecond > 0 ||
+        (lastGalleryCurCount != null && snapshot.galleryCurCount != lastGalleryCurCount) ||
+        (lastArchiveDownloadedBytes != null && snapshot.archiveDownloadedBytes != lastArchiveDownloadedBytes);
+    if (moved || lastProgressAt == null) {
+      lastProgressAt = now;
+    }
+    return lastProgressAt;
   }
 }
