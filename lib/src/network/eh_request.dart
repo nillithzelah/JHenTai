@@ -712,10 +712,15 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     bool appendMode = false,
     bool preserveHeaderCase = true,
     int? receiveTimeout,
+    Map<String, dynamic>? headers,
     String? range,
     bool deleteOnError = true,
     HtmlParser<T>? parser,
   }) async {
+    final Map<String, dynamic> requestHeaders = <String, dynamic>{
+      if (headers != null) ...headers,
+      if (range != null) 'Range': range,
+    };
     Response response = await _dio.download(
       url,
       path,
@@ -725,7 +730,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
       deleteOnError: deleteOnError,
       options: Options(
         preserveHeaderCase: preserveHeaderCase,
-        headers: range == null ? null : {'Range': range},
+        headers: requestHeaders.isEmpty ? null : requestHeaders,
         receiveTimeout: Duration(milliseconds: receiveTimeout ?? 0),
       ),
     );

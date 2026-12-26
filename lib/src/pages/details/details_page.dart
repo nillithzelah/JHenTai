@@ -957,7 +957,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
 
             String text = downloadProgress == null
                 ? 'download'.tr
-                : downloadProgress.downloadStatus == DownloadStatus.paused
+                : downloadProgress.canResume
                     ? 'resume'.tr
                     : downloadProgress.downloadStatus == DownloadStatus.downloading
                         ? 'pause'.tr
@@ -967,7 +967,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
 
             Icon icon = downloadProgress == null
                 ? Icon(Icons.download, color: disabled ? UIConfig.detailsPageActionDisabledIconColor(context) : UIConfig.detailsPageActionIconColor(context))
-                : downloadProgress.downloadStatus == DownloadStatus.paused
+                : downloadProgress.canResume
                     ? Icon(Icons.play_circle_outline, color: UIConfig.resumePauseButtonColor(context))
                     : downloadProgress.downloadStatus == DownloadStatus.downloading
                         ? Icon(Icons.pause_circle_outline, color: UIConfig.resumePauseButtonColor(context))

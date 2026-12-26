@@ -34,6 +34,7 @@ import '../../model/detail_page_info.dart';
 import '../../model/gallery_image.dart';
 import '../../model/read_page_info.dart';
 import '../../network/eh_request.dart';
+import '../../network/hath_image_fetch.dart';
 import '../../routes/routes.dart';
 import '../../service/local_config_service.dart';
 import '../../service/log.dart';
@@ -72,6 +73,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   final String switchGalleryHintId = 'switchGalleryHintId';
 
   ReadPageState state;
+
+  final Map<int, int> _onlineImageReloadAttempts = {};
+  final Set<int> _onlineImageAutoReloadScheduled = {};
 
   /// [readPageInfo] is null if read page is opened by route, see [ReadPage]
   ReadPageLogic({ReadPageInfo? readPageInfo}) : state = ReadPageState(readPageInfo ?? Get.arguments);
@@ -477,6 +481,44 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     state.images[index] = null;
     beginToParseImageUrl(index, true, reloadKey: reloadKey);
     updateSafely(['$onlineImageId::$index']);
+  }
+
+  void markOnlineImageLoaded(int index) {
+    _onlineImageReloadAttempts.remove(index);
+    _onlineImageAutoReloadScheduled.remove(index);
+  }
+
+  /// After a dead H@H node, re-parse with `nl` instead of waiting for a tap.
+  void scheduleAutoReloadFailedOnlineImage(int index) {
+    if (_onlineImageAutoReloadScheduled.contains(index)) {
+      return;
+    }
+    if ((_onlineImageReloadAttempts[index] ?? 0) >= HathImageFetchConsts.maxOnlineAutoReloads) {
+      return;
+    }
+    _onlineImageAutoReloadScheduled.add(index);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _onlineImageAutoReloadScheduled.remove(index);
+      _autoReloadFailedOnlineImage(index);
+    });
+  }
+
+  void _autoReloadFailedOnlineImage(int index) {
+    if (index < 0 || index >= state.images.length) {
+      return;
+    }
+    if (state.images[index] == null) {
+      return;
+    }
+    if (state.parseImageUrlStates[index] == LoadingState.loading) {
+      return;
+    }
+    final int attempts = _onlineImageReloadAttempts[index] ?? 0;
+    if (attempts >= HathImageFetchConsts.maxOnlineAutoReloads) {
+      return;
+    }
+    _onlineImageReloadAttempts[index] = attempts + 1;
+    reloadImage(index);
   }
 
   void listen2VolumeKeys() {
