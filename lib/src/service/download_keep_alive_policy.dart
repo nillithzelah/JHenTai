@@ -11,8 +11,9 @@ class DownloadKeepAlivePolicy {
   static bool shouldKeepAlive({
     required int galleryDownloadingCount,
     required int archiveInProgressCount,
+    bool quotaPaused = false,
   }) {
-    return galleryDownloadingCount > 0 || archiveInProgressCount > 0;
+    return galleryDownloadingCount > 0 || archiveInProgressCount > 0 || quotaPaused;
   }
 
   static bool isGalleryStatusInProgress(DownloadStatus status) {

@@ -150,12 +150,17 @@ class _GalleryMetadataStore {
       images[serialNo]!.imageHash ??= '';
     }
 
-    /// For some reason, downloaded status is not updated correctly, check it again
-    if (gallery.downloadStatusIndex != DownloadStatus.downloaded.index) {
-      int downloadedImageCount = images.fold(0, (total, image) => total + (image?.downloadStatus == DownloadStatus.downloaded ? 1 : 0));
-      if (downloadedImageCount == gallery.pageCount) {
-        gallery = gallery.copyWith(downloadStatusIndex: DownloadStatus.downloaded.index);
-      }
+    /// Reconcile gallery status with the actual image rows. Promote only when
+    /// every page is downloaded; demote a stale `downloaded` flag when any
+    /// page is missing, failed, paused, or still in flight.
+    final int downloadedImageCount = images.fold(0, (total, image) => total + (image?.downloadStatus == DownloadStatus.downloaded ? 1 : 0));
+    final DownloadStatus recoveredStatus = GalleryDownloadCompletion.recoverGalleryStatus(
+      persistedStatus: DownloadStatus.values[gallery.downloadStatusIndex],
+      pageCount: gallery.pageCount,
+      downloadedImageCount: downloadedImageCount,
+    );
+    if (recoveredStatus.index != gallery.downloadStatusIndex) {
+      gallery = gallery.copyWith(downloadStatusIndex: recoveredStatus.index);
     }
 
     return (gallery: gallery, images: images);

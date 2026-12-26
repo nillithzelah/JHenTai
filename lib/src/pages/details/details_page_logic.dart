@@ -400,16 +400,16 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
       return;
     }
 
-    if (downloadProgress.downloadStatus == DownloadStatus.paused) {
+    if (downloadProgress.canResume) {
       galleryDownloadService.resumeDownloadGallery(galleryDownloadedData);
       toast('${'resume'.tr}： ${state.galleryUrl.gid}', isCenter: false);
       return;
     } else if (downloadProgress.downloadStatus == DownloadStatus.downloading) {
       galleryDownloadService.pauseDownloadGallery(galleryDownloadedData);
       toast('${'pause'.tr}： ${state.galleryUrl.gid}', isCenter: false);
-    } else if (downloadProgress.downloadStatus == DownloadStatus.downloaded && state.galleryDetails?.newVersionGalleryUrl == null) {
+    } else if (downloadProgress.isFullyCompleted && state.galleryDetails?.newVersionGalleryUrl == null) {
       goToReadPage();
-    } else if (downloadProgress.downloadStatus == DownloadStatus.downloaded && state.galleryDetails?.newVersionGalleryUrl != null) {
+    } else if (downloadProgress.isFullyCompleted && state.galleryDetails?.newVersionGalleryUrl != null) {
       galleryDownloadService.updateGallery(galleryDownloadedData, state.galleryDetails!.newVersionGalleryUrl!);
       toast('${'update'.tr}： ${state.galleryUrl.gid}', isCenter: false);
     }

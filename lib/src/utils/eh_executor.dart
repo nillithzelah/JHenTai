@@ -52,6 +52,14 @@ abstract class EHExecutor {
   /// If task is in waiting queue, remove it
   void cancelTask(AsyncTask task);
 
+  /// Whether [task] is queued but has not started. A gallery whose tasks are
+  /// all waiting is queued behind other work, not hung; the download
+  /// watchdog needs the two states apart ([runningCount] is executor-wide).
+  bool isWaiting(AsyncTask task);
+
+  /// Whether [task] has started and has not finished yet.
+  bool isRunning(AsyncTask task);
+
   /// Notifies the listeners about a state change in [Executor], for example:
   /// - one or more tasks have started
   /// - one or more tasks have completed
@@ -70,6 +78,7 @@ class _EHExecutor implements EHExecutor {
   final Map<AsyncTask, _PriorityItem> task2WaitingItem = {};
   final PriorityQueue<_PriorityItem> _waiting = PriorityQueue<_PriorityItem>((a, b) => a.priority - b.priority);
   final ListQueue<_PriorityItem> _running = ListQueue<_PriorityItem>();
+  final Set<AsyncTask> _runningTasks = <AsyncTask>{};
   final ListQueue<DateTime> _started = ListQueue<DateTime>();
   final StreamController _onChangeController = StreamController.broadcast();
   bool _closing = false;
@@ -84,6 +93,12 @@ class _EHExecutor implements EHExecutor {
 
   @override
   int get waitingCount => _waiting.length;
+
+  @override
+  bool isWaiting(AsyncTask task) => task2WaitingItem.containsKey(task);
+
+  @override
+  bool isRunning(AsyncTask task) => _runningTasks.contains(task);
 
   @override
   int get scheduledCount => runningCount + waitingCount;
@@ -114,7 +129,7 @@ class _EHExecutor implements EHExecutor {
   @override
   Future<R> scheduleTask<R>(int priority, AsyncTask<R> task) async {
     if (isClosing) throw Exception('Executor doesn\'t accept tasks.');
-    final item = _PriorityItem<R>(priority);
+    final item = _PriorityItem<R>(priority, task);
     _waiting.add(item);
     task2WaitingItem[task] = item;
     _trigger();
@@ -137,6 +152,7 @@ class _EHExecutor implements EHExecutor {
       }
     }
     _running.remove(item);
+    _runningTasks.remove(task);
     _trigger();
     item.done.complete();
     return item.result.future;
@@ -265,6 +281,7 @@ class _EHExecutor implements EHExecutor {
 
       final item = _waiting.removeFirst();
       _running.add(item);
+      _runningTasks.add(item.task);
       item.done.future.whenComplete(() {
         _trigger();
         if (!_closing && _onChangeController.hasListener && !_onChangeController.isClosed) {
@@ -278,9 +295,10 @@ class _EHExecutor implements EHExecutor {
 
 class _PriorityItem<R> {
   final int priority;
+  final AsyncTask<R> task;
   final trigger = Completer();
   final result = Completer<R>();
   final done = Completer();
 
-  _PriorityItem(this.priority);
+  _PriorityItem(this.priority, this.task);
 }

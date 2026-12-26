@@ -40,9 +40,9 @@ class ReadSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeCircle
   RxDouble autoModeInterval = 2.0.obs;
   Rx<AutoModeStyle> autoModeStyle = AutoModeStyle.turnPage.obs;
   Rx<TurnPageMode> turnPageMode = TurnPageMode.adaptive.obs;
-  RxInt preloadDistance = 1.obs;
+  RxInt preloadDistance = 2.obs;
   RxInt preloadDistanceLocal = GetPlatform.isIOS ? 3.obs : 8.obs;
-  RxInt preloadPageCount = 1.obs;
+  RxInt preloadPageCount = 3.obs;
   RxInt preloadPageCountLocal = 3.obs;
   RxBool displayFirstPageAlone = true.obs;
   RxBool portraitDisplayFirstPageAlone = true.obs;

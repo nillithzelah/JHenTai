@@ -1,3 +1,5 @@
+import 'package:jhentai/src/consts/fork_update_consts.dart';
+
 /// Pure helpers for this fork's GitHub APK updates.
 ///
 /// Version rule (see [isRemoteNewer] and [rankForRelease]):
@@ -18,6 +20,7 @@ class ForkGithubAsset {
     required this.name,
     required this.browserDownloadUrl,
     this.size = 0,
+    this.digest,
     this.updatedAt,
     this.contentType,
     this.state,
@@ -26,6 +29,7 @@ class ForkGithubAsset {
   final String name;
   final String browserDownloadUrl;
   final int size;
+  final String? digest;
   final DateTime? updatedAt;
   final String? contentType;
   final String? state;
@@ -48,6 +52,7 @@ class ForkGithubAsset {
       name: json['name'] as String? ?? '',
       browserDownloadUrl: json['browser_download_url'] as String? ?? '',
       size: json['size'] as int? ?? 0,
+      digest: json['digest'] as String?,
       updatedAt: DateTime.tryParse(json['updated_at'] as String? ?? ''),
       contentType: json['content_type'] as String?,
       state: json['state'] as String?,
@@ -363,4 +368,89 @@ String sanitizeApkFileName(String name) {
 
 bool isForkReleasesApiUrl(String url) {
   return url.contains('api.github.com/repos/nillithzelah/JHenTai/releases') && !url.contains('jiangtian616');
+}
+
+bool isUpstreamJhentaiUrl(String url) {
+  return url.contains('jiangtian616/JHenTai');
+}
+
+/// `https://www.wubug.cc/dl/<same GitHub APK filename>`. Empty when the name
+/// is unusable so we never fetch a generic `update.apk` from the CDN.
+String domesticApkUrl(String fileName) {
+  final String name = sanitizeApkFileName(fileName);
+  if (name.isEmpty || name.toLowerCase() == 'update.apk') {
+    return '';
+  }
+  return '${ForkUpdateConsts.domesticCdnBaseUrl}/$name';
+}
+
+bool isDomesticApkUrl(String url) {
+  final Uri? uri = Uri.tryParse(url);
+  if (uri == null || uri.scheme != 'https') {
+    return false;
+  }
+  if (uri.host != ForkUpdateConsts.domesticCdnHost) {
+    return false;
+  }
+  return uri.path.startsWith('/dl/');
+}
+
+/// Domestic copies are fetched with a dedicated DIRECT HttpClient so the
+/// download does not depend on 「系统代理」 or 「开启域名前置」.
+/// GitHub fallback still goes through the app HTTP client and its proxy.
+bool usesDirectConnectionForUpdateUrl(String url) => isDomesticApkUrl(url);
+
+/// Domestic copy first, GitHub release asset second. Upstream jiangtian616
+/// URLs are dropped.
+List<String> apkDownloadCandidates({
+  required String fileName,
+  required String githubUrl,
+}) {
+  final List<String> urls = <String>[];
+  final String domestic = domesticApkUrl(fileName);
+  if (domestic.isNotEmpty && !isUpstreamJhentaiUrl(domestic)) {
+    urls.add(domestic);
+  }
+  if (githubUrl.isNotEmpty && !isUpstreamJhentaiUrl(githubUrl)) {
+    urls.add(githubUrl);
+  }
+  return urls;
+}
+
+/// GitHub now returns `digest: "sha256:<hex>"` on release assets.
+String? parseGithubAssetSha256(String? digest) {
+  if (digest == null) {
+    return null;
+  }
+  final String trimmed = digest.trim().toLowerCase();
+  const String prefix = 'sha256:';
+  if (!trimmed.startsWith(prefix)) {
+    return null;
+  }
+  final String hex = trimmed.substring(prefix.length);
+  if (hex.length != 64 || !RegExp(r'^[0-9a-f]+$').hasMatch(hex)) {
+    return null;
+  }
+  return hex;
+}
+
+/// Size and optional SHA-256 checks for a finished APK download.
+bool isAcceptableApkPayload({
+  required int length,
+  int expectedSize = 0,
+  String? expectedSha256,
+  String? actualSha256,
+}) {
+  if (length < 1024) {
+    return false;
+  }
+  if (expectedSize > 0 && length != expectedSize) {
+    return false;
+  }
+  if (expectedSha256 != null && expectedSha256.isNotEmpty) {
+    if (actualSha256 == null || actualSha256.toLowerCase() != expectedSha256.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
 }

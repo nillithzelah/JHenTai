@@ -9,6 +9,7 @@ import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_request.dart';
+import 'package:jhentai/src/network/hath_image_fetch.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/isolate_service.dart';
@@ -49,7 +50,7 @@ AppUpdateService appUpdateService = AppUpdateService();
 class AppUpdateService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   late File file;
   int? fromVersion;
-  static const int toVersion = 13;
+  static const int toVersion = 14;
 
   List<UpdateHandler> updateHandlers = [
     FirstOpenHandler(),
@@ -64,6 +65,7 @@ class AppUpdateService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBe
     MigrateGalleryHistoryHandler(),
     MigrateStorageConfigHandler(),
     RenameGallerysPageLogicKeyHandler(),
+    BumpOnlineImagePreloadHandler(),
   ];
 
   @override
@@ -814,4 +816,30 @@ class RenameGallerysPageLogicKeyHandler implements UpdateHandler {
 
   @override
   Future<void> onReady() async {}
+}
+
+/// Existing installs kept online preload at 1+1. Bump only if the user never
+/// changed those factory values so more H@H fetches start while reading.
+class BumpOnlineImagePreloadHandler implements UpdateHandler {
+  @override
+  List<JHLifeCircleBean> get initDependencies => [readSetting];
+
+  @override
+  Future<bool> match(int? fromVersion, int toVersion) async {
+    return fromVersion != null && fromVersion < 14;
+  }
+
+  @override
+  Future<void> onInit() async {}
+
+  @override
+  Future<void> onReady() async {
+    log.info('BumpOnlineImagePreloadHandler onReady');
+    if (readSetting.preloadDistance.value == HathImageFetchConsts.previousOnlinePreloadDistance) {
+      await readSetting.savePreloadDistance(HathImageFetchConsts.defaultOnlinePreloadDistance);
+    }
+    if (readSetting.preloadPageCount.value == HathImageFetchConsts.previousOnlinePreloadPageCount) {
+      await readSetting.savePreloadPageCount(HathImageFetchConsts.defaultOnlinePreloadPageCount);
+    }
+  }
 }

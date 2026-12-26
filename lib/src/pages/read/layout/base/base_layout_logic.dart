@@ -278,28 +278,30 @@ abstract class BaseLayoutLogic extends GetxController with GetTickerProviderStat
 
   /// Mobile bottom action sheet for downloaded-mode images.
   void showDownloadedMobileBottomMenu(int index, BuildContext context) {
-    if (galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus != DownloadStatus.downloaded) {
-      return;
-    }
+    final DownloadStatus? imageStatus =
+        galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus;
+    final bool imageDownloaded = imageStatus == DownloadStatus.downloaded;
 
     showCupertinoModalPopup(
       context: context,
       builder: (_) => CupertinoActionSheet(
         actions: [
-          CupertinoActionSheetAction(
-            child: ehActionSheetText('share'.tr),
-            onPressed: () {
-              backRoute();
-              shareDownloadedImageFile(index);
-            },
-          ),
-          CupertinoActionSheetAction(
-            child: ehActionSheetText('copyImage'.tr),
-            onPressed: () {
-              backRoute();
-              copyDownloadedImageFile(index);
-            },
-          ),
+          if (imageDownloaded)
+            CupertinoActionSheetAction(
+              child: ehActionSheetText('share'.tr),
+              onPressed: () {
+                backRoute();
+                shareDownloadedImageFile(index);
+              },
+            ),
+          if (imageDownloaded)
+            CupertinoActionSheetAction(
+              child: ehActionSheetText('copyImage'.tr),
+              onPressed: () {
+                backRoute();
+                copyDownloadedImageFile(index);
+              },
+            ),
           CupertinoActionSheetAction(
             child: ehActionSheetText('copyEHPageUrl'.tr),
             onPressed: () async {
@@ -307,13 +309,14 @@ abstract class BaseLayoutLogic extends GetxController with GetTickerProviderStat
               copyEHPageUrl(index);
             },
           ),
-          CupertinoActionSheetAction(
-            child: ehActionSheetText('save'.tr),
-            onPressed: () {
-              backRoute();
-              saveDownloadedImageFile(index);
-            },
-          ),
+          if (imageDownloaded)
+            CupertinoActionSheetAction(
+              child: ehActionSheetText('save'.tr),
+              onPressed: () {
+                backRoute();
+                saveDownloadedImageFile(index);
+              },
+            ),
           CupertinoActionSheetAction(
             child: ehActionSheetText('reDownload'.tr),
             onPressed: () {
@@ -370,18 +373,17 @@ abstract class BaseLayoutLogic extends GetxController with GetTickerProviderStat
     required BuildContext context,
     required Offset position,
   }) async {
-    if (galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus != DownloadStatus.downloaded) {
-      return;
-    }
+    final bool imageDownloaded =
+        galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus == DownloadStatus.downloaded;
 
     final selected = await showMenu<String>(
       context: context,
       popUpAnimationStyle: AnimationStyle.noAnimation,
       position: RelativeRect.fromLTRB(position.dx, position.dy, position.dx, position.dy),
       items: [
-        PopupMenuItem(value: 'copyImage', child: Text('copyImage'.tr)),
+        if (imageDownloaded) PopupMenuItem(value: 'copyImage', child: Text('copyImage'.tr)),
         PopupMenuItem(value: 'copy_eh_page_url', child: Text('copyEHPageUrl'.tr)),
-        PopupMenuItem(value: 'save', child: Text('save'.tr)),
+        if (imageDownloaded) PopupMenuItem(value: 'save', child: Text('save'.tr)),
         PopupMenuItem(value: 'redownload', child: Text('reDownload'.tr)),
         PopupMenuItem(value: 'open_read_setting', child: Text('setting'.tr)),
       ],

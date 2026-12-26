@@ -153,7 +153,7 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
 
                   Widget cover = buildGroupInnerImage(image);
 
-                  if (logic.downloadService.galleryDownloadInfos[gallery.gid]?.downloadProgress.downloadStatus == DownloadStatus.downloaded) {
+                  if (logic.downloadService.galleryDownloadInfos[gallery.gid]?.downloadProgress.isFullyCompleted == true) {
                     return cover;
                   }
 
@@ -187,7 +187,7 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
         builder: (_) => GetBuilder<GalleryDownloadService>(
           id: '${logic.downloadService.galleryDownloadSuccessId}::${gallery.gid}',
           builder: (_) {
-            if (logic.downloadService.galleryDownloadInfos[gallery.gid]?.downloadProgress.downloadStatus == DownloadStatus.downloaded) {
+            if (logic.downloadService.galleryDownloadInfos[gallery.gid]?.downloadProgress.isFullyCompleted == true) {
               if (state.selectedGids.contains(gallery.gid)) {
                 return Stack(
                   children: [_buildCover(gallery), _buildSelectedIcon()],
@@ -284,6 +284,8 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
       child: GetBuilder<GalleryDownloadService>(
         id: '${logic.downloadService.galleryDownloadProgressId}::${gallery.gid}',
         builder: (_) => Text(
+          /// "Failed" is spelled out: the play icon alone reads as "paused".
+          '${downloadProgress.downloadStatus == DownloadStatus.downloadFailed ? '${'downloadFailed'.tr}  ' : ''}'
           '${downloadProgress.curCount} / ${downloadProgress.totalCount}',
           style: const TextStyle(fontSize: UIConfig.downloadPageGridViewInfoTextSize, color: UIConfig.downloadPageGridTextColor),
         ),
@@ -294,7 +296,7 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
   GestureDetector _buildActionButton(GalleryDownloadInfo gallery, GalleryDownloadProgress downloadProgress, GalleryDownloadSpeedComputer speedComputer) {
     return GestureDetector(
       onTap: () {
-        downloadProgress.downloadStatus == DownloadStatus.paused
+        downloadProgress.canResume
             ? logic.downloadService.resumeDownloadGallery(gallery)
             : logic.downloadService.pauseDownloadGallery(gallery);
       },
@@ -313,7 +315,7 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
                   ),
                 )
               : Icon(
-                  downloadProgress.downloadStatus == DownloadStatus.paused ? Icons.play_arrow : Icons.done,
+                  downloadProgress.canResume ? Icons.play_arrow : Icons.done,
                   color: UIConfig.downloadPageGridTextColor,
                 ),
         ),

@@ -187,6 +187,7 @@ abstract class BaseLayout extends StatelessWidget {
   /// failed for online mode
   Widget _failedWidgetBuilder(int index, ExtendedImageState state) {
     log.warning('online image widget build failed', state.lastException);
+    logic.readPageLogic.scheduleAutoReloadFailedOnlineImage(index);
 
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -203,6 +204,7 @@ abstract class BaseLayout extends StatelessWidget {
 
   /// completed for online mode
   Widget? completedWidgetBuilderCallBack(int index, ExtendedImageState state) {
+    logic.readPageLogic.markOnlineImageLoaded(index);
     if (state.extendedImageInfo == null || logic.readPageState.imageContainerSizes[index] != null) {
       return null;
     }
@@ -291,9 +293,14 @@ abstract class BaseLayout extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (downloadStatus == DownloadStatus.downloading) const CircularProgressIndicator(),
-          if (downloadStatus == DownloadStatus.paused) const Icon(Icons.pause_circle_outline, color: UIConfig.readPageButtonColor),
+          if (downloadStatus != DownloadStatus.downloading) const Icon(Icons.pause_circle_outline, color: UIConfig.readPageButtonColor),
           Text(downloadStatus == DownloadStatus.downloading ? 'parsingPage'.tr : 'paused'.tr).marginOnly(top: 8),
           Text((index + 1).toString()).marginOnly(top: 4),
+          if (downloadStatus != DownloadStatus.downloading)
+            TextButton(
+              onPressed: () => galleryDownloadService.reDownloadImage(readPageState.readPageInfo.gid!, index),
+              child: Text('reDownload'.tr, style: const TextStyle(color: UIConfig.readPageButtonColor)),
+            ),
         ],
       ),
     );
@@ -310,9 +317,14 @@ abstract class BaseLayout extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (downloadStatus == DownloadStatus.downloading) const CircularProgressIndicator(),
-          if (downloadStatus == DownloadStatus.paused) const Icon(Icons.pause_circle_outline, color: UIConfig.readPageButtonColor),
+          if (downloadStatus != DownloadStatus.downloading) const Icon(Icons.pause_circle_outline, color: UIConfig.readPageButtonColor),
           Text(downloadStatus == DownloadStatus.downloading ? 'parsingURL'.tr : 'paused'.tr).marginOnly(top: 8),
           Text((index + 1).toString()).marginOnly(top: 4),
+          if (downloadStatus != DownloadStatus.downloading)
+            TextButton(
+              onPressed: () => galleryDownloadService.reDownloadImage(readPageState.readPageInfo.gid!, index),
+              child: Text('reDownload'.tr, style: const TextStyle(color: UIConfig.readPageButtonColor)),
+            ),
         ],
       ),
     );
@@ -367,6 +379,10 @@ abstract class BaseLayout extends StatelessWidget {
         const Icon(Icons.pause_circle_outline, color: UIConfig.readPageButtonColor),
         Text('paused'.tr).marginOnly(top: 8),
         Text((index + 1).toString()),
+        TextButton(
+          onPressed: () => galleryDownloadService.reDownloadImage(readPageState.readPageInfo.gid!, index),
+          child: Text('reDownload'.tr, style: const TextStyle(color: UIConfig.readPageButtonColor)),
+        ),
       ],
     );
   }
@@ -393,6 +409,10 @@ abstract class BaseLayout extends StatelessWidget {
           icon: const Icon(Icons.sentiment_very_dissatisfied),
           text: Text('error'.tr, style: const TextStyle(color: UIConfig.readPageButtonColor)),
           onPressed: state.reLoadImage,
+        ),
+        TextButton(
+          onPressed: () => galleryDownloadService.reDownloadImage(readPageState.readPageInfo.gid!, index),
+          child: Text('reDownload'.tr, style: const TextStyle(color: UIConfig.readPageButtonColor)),
         ),
         Text((index + 1).toString()),
       ],
